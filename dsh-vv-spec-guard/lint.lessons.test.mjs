@@ -39,8 +39,10 @@ check('indexed but file missing → lesson-ref', lint(spec(lessons('lesson-gone'
 check('approved spec → lesson-ref is a warning', has(lint(spec(lessons('lesson-nope'), 'approved')), 'lesson-ref', 'warnings') && !has(lint(spec(lessons('lesson-nope'), 'approved')), 'lesson-ref'))
 check('non-dep child → lesson-ref', has(lint(spec('<lessons><lesson>x</lesson></lessons>')), 'lesson-ref'))
 const unref = lint(spec(paths(SESSION)))
-check('path-bound lesson matching <paths> unreferenced → warning naming the path', unref.warnings.some((w) => w.rule === 'lesson-unreferenced' && w.message.includes('lesson-session-trap') && w.message.includes('session.model.ts')), unref.warnings)
-check('path-bound lesson referenced → no warning', !has(lint(spec(paths(SESSION) + lessons('lesson-session-trap'))), 'lesson-unreferenced', 'warnings'))
+check('draft: path-bound lesson matching <paths> unreferenced → error naming the path', unref.errors.some((w) => w.rule === 'lesson-unreferenced' && w.message.includes('lesson-session-trap') && w.message.includes('session.model.ts')), unref.errors)
+check('approved legacy spec: unreferenced path-bound lesson → warning only', has(lint(spec(paths(SESSION), 'approved')), 'lesson-unreferenced', 'warnings'))
+check('approved spec dated on/after v2-since: unreferenced path-bound lesson → error', has(lintSpec(spec(paths(SESSION), 'approved'), { lessonIndex: INDEX, packageDate: '2026-12-08', qualityGates: { v2Since: '2026-12-07', scenarioDirs: [], lifecycleSurfaces: [], lifecycleVariants: [], persistedStateApis: [] } }), 'lesson-unreferenced'))
+check('path-bound lesson referenced → no finding', !has(lint(spec(paths(SESSION) + lessons('lesson-session-trap'))), 'lesson-unreferenced') && !has(lint(spec(paths(SESSION) + lessons('lesson-session-trap'))), 'lesson-unreferenced', 'warnings'))
 check('unrelated paths → no warning', !has(lint(spec(paths('packages/platform/core/src/a.ts'))), 'lesson-unreferenced', 'warnings'))
 check('no index → lesson rules silent', !has(lintSpec(spec(lessons('lesson-nope'))), 'lesson-ref'))
 
@@ -49,7 +51,7 @@ const plan = (body, file = 'packages/platform/core/src/a.ts') => `<plan><status>
 const lintP = (text) => lintPlan(text, { specText: SPEC, lessonIndex: INDEX })
 check('plan carries the spec lesson → no lesson-carry', !has(lintP(plan(lessons('lesson-general'))), 'lesson-carry', 'warnings'))
 check('plan drops a spec lesson → lesson-carry', lintP(plan('')).warnings.some((w) => w.rule === 'lesson-carry' && w.message.includes('lesson-general')))
-check('task file matching a path-bound lesson → lesson-unreferenced', has(lintP(plan(lessons('lesson-general'), SESSION)), 'lesson-unreferenced', 'warnings'))
+check('draft plan: task file matching a path-bound lesson → lesson-unreferenced error', has(lintP(plan(lessons('lesson-general'), SESSION)), 'lesson-unreferenced'))
 check('plan unknown ref → lesson-ref error (draft)', has(lintP(plan(lessons('lesson-general', 'lesson-nope'))), 'lesson-ref'))
 
 const LIVE = '/Users/alex_quidditch/projects/foundation/.vvoc/lessons/index.xml'

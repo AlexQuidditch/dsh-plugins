@@ -20,7 +20,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node lint.p1.test.mjs && node lint.p3.test.mjs && node lint.p4.test.mjs && node lint.amend.test.mjs && node lint.v2census.test.mjs && node lint.grace.test.mjs && node lint.graceaudit.test.mjs && node lint.invariant.test.mjs && node lint.vue.test.mjs && node lint.submodule.test.mjs && node lint.specv2.test.mjs && node lint.tierfloor.test.mjs && node lint.actorproof.test.mjs && node lint.scenariopin.test.mjs && node lint.planpaths.test.mjs && node lint.amendment.test.mjs && node lint.lessons.test.mjs && node state.test.mjs && node metrics.test.mjs && node census.test.mjs"
+    "test": "node lint.p1.test.mjs && node lint.p3.test.mjs && node lint.p4.test.mjs && node lint.amend.test.mjs && node lint.v2census.test.mjs && node lint.grace.test.mjs && node lint.graceaudit.test.mjs && node lint.invariant.test.mjs && node lint.vue.test.mjs && node lint.submodule.test.mjs && node lint.specv2.test.mjs && node lint.tierfloor.test.mjs && node lint.actorproof.test.mjs && node lint.scenariopin.test.mjs && node lint.planpaths.test.mjs && node lint.amendment.test.mjs && node lint.lessons.test.mjs && node state.test.mjs && node metrics.test.mjs && node lint.regression.test.mjs && node census.test.mjs"
   },
   "files": [
     "lib/index.js",

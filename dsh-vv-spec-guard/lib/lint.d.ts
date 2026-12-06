@@ -104,8 +104,26 @@ export interface CensusLintData {
      */
     submodulePaths?: string[];
 }
+/**
+ * Host-supplied inputs of the regression-prevention gates (overlay <vv-quality-gates>, the
+ * e2e scenario index, the package date). All optional: without them the gates stay silent.
+ */
+export interface QualityGateOptions {
+    /** YYYY-MM-DD from the package directory name (.vvoc/specs/YYYY-MM-DD-<slug>). */
+    packageDate?: string;
+    /** Parsed overlay <vv-quality-gates>. */
+    qualityGates?: QualityGates;
+    /** Every e2e scenario file under the gate's scenario dirs, with its <scenario-guards> header. */
+    scenarioIndex?: ScenarioIndexEntry[];
+    /**
+     * spec_guard_approve: no approval was ever recorded for this artifact. A first approval is the
+     * draft→approved transition, so it is linted as strictly as a draft or a package dated on/after
+     * <v2-since>: grandfathering covers re-approvals of already approved packages only.
+     */
+    firstApproval?: boolean;
+}
 /** Options for lintSpec. */
-export interface SpecLintOptions extends LintApprovalOptions {
+export interface SpecLintOptions extends LintApprovalOptions, QualityGateOptions {
     /** Override the lifecycle status (defaults to the root `status` attribute). */
     status?: string;
     /** P1: host-supplied census data for the cross-scope rules. */
@@ -118,6 +136,8 @@ export interface SpecLintOptions extends LintApprovalOptions {
     programLink?: ProgramLinkData;
     /** Host-read .vvoc/lessons/index.xml entries (with file existence); lesson rules are silent without it. */
     lessonIndex?: LessonIndexEntry[];
+    /** Spec <paths> files (host-scanned) that call a persisted-state API (localStorage, cookies…). */
+    persistedStateFiles?: string[];
 }
 /** One .vvoc/lessons/index.xml entry as the lesson rules need it. */
 export interface LessonIndexEntry {
@@ -127,6 +147,8 @@ export interface LessonIndexEntry {
     appliesToPaths: string[];
     /** Host: the entry's lesson file exists. */
     exists?: boolean;
+    /** Host: the lesson file's <guard-scenario> paths (the executable check of the lesson). */
+    guardScenarios?: string[];
 }
 /** What the host found for a spec's <program> / <package-id> link. */
 export interface ProgramLinkData {
@@ -157,6 +179,8 @@ export interface ReceiptLike {
     scenario?: string;
     /** ISO-8601 time the receipt was written. */
     ts?: string;
+    /** Actor-run receipts: a run of the pre-change code (before the package's first code commit). */
+    baseline?: boolean;
 }
 /** Host-computed approval pin of one plan scenario file (scenario:<path> in approvals.json). */
 export interface ScenarioPin {
@@ -180,7 +204,7 @@ export interface ActorRunFreshness {
     fresh_heads: string[];
 }
 /** Options for lintPlan. */
-export interface PlanLintOptions extends LintApprovalOptions {
+export interface PlanLintOptions extends LintApprovalOptions, QualityGateOptions {
     /** Override the lifecycle status (defaults to the root `status` attribute). */
     status?: string;
     /** Sibling spec.xml text, for the architecture component-subset check. */
@@ -197,6 +221,19 @@ export interface PlanLintOptions extends LintApprovalOptions {
     actorRunFreshness?: ActorRunFreshness[];
     /** Host-read .vvoc/lessons/index.xml entries (with file existence). */
     lessonIndex?: LessonIndexEntry[];
+    /** approvals.json baseline_oid of plan.xml: receipts with this head_oid are baseline runs. */
+    baselineOid?: string;
+    /** Package reviews/**\/*.md texts (package-relative paths), for declared coverage gaps. */
+    reviewTexts?: Array<{
+        path: string;
+        text: string;
+    }>;
+    /** reviews/coverage-gaps.xml text, when present. */
+    coverageGapsText?: string;
+    /** Spec <paths> files that call a persisted-state API (host-scanned), for the spec side only. */
+    persistedStateFiles?: string[];
+    /** Host-parsed repo overlay policy (passed through to lintSpec by lintFile). */
+    tierPolicy?: RepoTierPolicy;
 }
 /**
  * Lint one spec.xml against the vv-spec contract.
@@ -320,3 +357,49 @@ export interface PlanRiskResult {
  * with a note because the declared-path extraction cannot be trusted.
  */
 export declare function classifyPlanRisk(text: string): PlanRiskResult;
+/** Lifecycle perturbations a client-state / routing / session change must answer for. */
+export declare const DEFAULT_LIFECYCLE_VARIANTS: readonly string[];
+export declare const DEFAULT_SCENARIO_DIRS: readonly string[];
+export declare const DEFAULT_PERSISTED_STATE_APIS: readonly string[];
+/** The repo's regression-prevention policy, parsed from the overlay <vv-quality-gates>. */
+export interface QualityGates {
+    /** Packages dated on/after this YYYY-MM-DD get the v2 and regression gates as errors. */
+    v2Since?: string;
+    scenarioDirs: string[];
+    /** Globs of client-state, routing, guard and session code: a spec touching them needs <lifecycle>. */
+    lifecycleSurfaces: string[];
+    lifecycleVariants: string[];
+    persistedStateApis: string[];
+}
+/** One e2e scenario file and its <scenario-guards> header (guarded: false when it has none). */
+export interface ScenarioIndexEntry {
+    /** Repo-relative path. */
+    path: string;
+    guarded: boolean;
+    /** Globs of the code the scenario guards: a plan touching them must run it. */
+    guards: string[];
+    /** Critical path: run on the baseline and at HEAD; a baseline-green / HEAD-red run blocks close. */
+    critical: boolean;
+    /** Package ids or paths whose escaped regression this scenario was written for. */
+    regressionOf: string[];
+    /** Lifecycle variants the scenario exercises (reload, deep-link, …). */
+    lifecycle: string[];
+}
+/** One reviews/coverage-gaps.xml GAP-NNN: a declared hole in the evidence, accepted by the operator. */
+export interface CoverageGap {
+    id: string;
+    evidence: string;
+    quote: string;
+    scenario: string;
+    reason: string;
+    acceptedBy: string;
+}
+/** Parse the overlay <vv-quality-gates> section; undefined when the overlay has none. */
+export declare function parseQualityGates(overlayText: string): QualityGates | undefined;
+/** Parse a scenario markdown file's <scenario-guards> block into an index entry. */
+export declare function parseScenarioGuards(path: string, text: string): ScenarioIndexEntry;
+/** Parse reviews/coverage-gaps.xml; problems are returned, never thrown. */
+export declare function parseCoverageGaps(text: string): {
+    gaps: CoverageGap[];
+    problems: string[];
+};

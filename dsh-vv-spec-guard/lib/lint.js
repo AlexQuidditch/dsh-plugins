@@ -340,12 +340,19 @@ export function lintSpec(text, options = {}) {
     }
     // Spec schema v2 (unique-tag only): persisted tier, REQ-NNN requirements, Tier 3
     // sections, and the final-census input check.
-    lintSpecSchema(root, verdict, status, options.tierPolicy);
+    const isNew = isNewPackage(options);
+    lintSpecSchema(root, verdict, status, options.tierPolicy, isNew);
     lintCensusInputs(root, verdict, options.census);
+    if (!isLegacyGeneration(root)) {
+        const enforce = specEnforced(root, status, isNew);
+        lintLifecycleMatrix(root, verdict, enforce, options);
+        lintPersistedState(root, verdict, enforce, options);
+        lintRegressionOf(root, verdict, enforce);
+    }
     lintAmendments(root, verdict, status, options.supersededSpecDigests);
     lintProgramLink(root, verdict, status, options.programLink);
     if (options.lessonIndex !== undefined) {
-        lintLessonRefs(root, verdict, status, options.lessonIndex, specPathEntries(root).map((entry) => normalizeRepoPath(entry.path)));
+        lintLessonRefs(root, verdict, status, options.lessonIndex, specPathEntries(root).map((entry) => normalizeRepoPath(entry.path)), isNew);
     }
     // P1 cross-scope rules (generation-neutral). impact-present is paths-based and
     // always runs; the census-dependent rules need host-supplied values.
@@ -505,7 +512,7 @@ export function lintPlan(text, options = {}) {
     lintPlanVerifyProfile(root, verdict, options.specText);
     lintPlanPathsSubset(root, verdict, options.specText, status);
     if (options.lessonIndex !== undefined) {
-        const planRefs = lintLessonRefs(root, verdict, status, options.lessonIndex, [...taskFilesOf(root).values()].flat());
+        const planRefs = lintLessonRefs(root, verdict, status, options.lessonIndex, [...taskFilesOf(root).values()].flat(), isNewPackage(options));
         const spec = parseSpecText(options.specText);
         const missing = spec === undefined ? [] : lessonRefsOf(spec).filter((slug) => !planRefs.includes(slug));
         if (missing.length > 0) {
@@ -513,6 +520,7 @@ export function lintPlan(text, options = {}) {
         }
     }
     lintE2eScenarioCoverage(root, verdict, options.specText);
+    lintPlanRegressionGates(root, verdict, status, requireReceipts, options);
     if (requireReceipts)
         lintRequirementAttainment(root, verdict, options.specText, options.receipts ?? []);
     if (requireReceipts)
@@ -798,17 +806,21 @@ function lintPlanVerifyProfile(planRoot, verdict, specText) {
  * A pre-v2 spec that was approved or applied before the rules existed is grandfathered:
  * the same findings are warnings, so in-flight packages are not broken retroactively.
  */
-function lintSpecSchema(root, verdict, status, tierPolicy) {
-    if (isLegacyGeneration(root))
+function lintSpecSchema(root, verdict, status, tierPolicy, isNew) {
+    if (isLegacyGeneration(root)) {
+        if (isNew)
+            verdict.errors.push({ rule: 'spec-v2-required', message: 'a new package (first approval, or dated on/after the overlay <v2-since>) cannot be a legacy (root-attribute) spec — write the v2 unique-tag spec' });
         return;
+    }
     const tier = childrenNamed(root, 'tier')[0];
     const requirements = childrenNamed(root, 'requirements')[0];
     // A pre-v2 tier name (<tier>formal</tier>) does not opt a spec into v2: only the v2 form
-    // (<tier><level>), <requirements>, or draft status does.
-    const enforce = isV2Tier(tier) || requirements !== undefined || status === 'draft';
+    // (<tier><level>), <requirements>, draft status, or a package date on/after <v2-since> does.
+    // Grandfathering is by date, not by format: a new package cannot opt out by writing the old form.
+    const enforce = specEnforced(root, status, isNew);
     const report = (rule, message) => {
         if (enforce)
-            verdict.errors.push({ rule, message });
+            verdict.errors.push({ rule, message: isNew && !isV2Tier(tier) && requirements === undefined && status !== 'draft' ? `${message} (new package — first approval or dated on/after <v2-since>: the pre-v2 form is not grandfathered)` : message });
         else
             verdict.warnings.push({ rule, message: `${message} (pre-v2 ${status} spec: warning only; new specs must carry it)` });
     };
@@ -1180,7 +1192,7 @@ function lessonRefsOf(root) {
  * lesson-unreferenced: a path-bound lesson whose applies-to-paths match the artifact's paths is
  * referenced. Returns the referenced slugs.
  */
-function lintLessonRefs(root, verdict, status, index, paths) {
+function lintLessonRefs(root, verdict, status, index, paths, strict = false) {
     const byslug = new Map(index.map((entry) => [entry.slug, entry]));
     const report = (message) => {
         if (status === 'draft')
@@ -1210,7 +1222,12 @@ function lintLessonRefs(root, verdict, status, index, paths) {
             unreferenced.push(`${entry.slug} (${hit})`);
     }
     if (unreferenced.length > 0) {
-        verdict.warnings.push({ rule: 'lesson-unreferenced', message: `path-bound lesson(s) apply but are not in <lessons>: ${unreferenced.join(', ')} — read them and add the refs` });
+        const finding = { rule: 'lesson-unreferenced', message: `path-bound lesson(s) apply but are not in <lessons>: ${unreferenced.join(', ')} — read them and add the refs` };
+        // A package dated on/after <v2-since> (or a draft) cannot skip a lesson bound to its paths.
+        if (strict || status === 'draft')
+            verdict.errors.push(finding);
+        else
+            verdict.warnings.push(finding);
     }
     return refs;
 }
@@ -1966,4 +1983,375 @@ export function classifyPlanRisk(text) {
     }
     reasons.sort((left, right) => PLAN_RISK_CATEGORIES.indexOf(left.category) - PLAN_RISK_CATEGORIES.indexOf(right.category));
     return { level: reasons.length === 0 ? 'standard' : 'mandatory', reasons };
+}
+// ── Regression-prevention gates (overlay <vv-quality-gates>) ─────────────────
+//
+// A delivered package broke two critical paths (the acting actor did not survive a reload; a
+// cold private deep link fell to /dashboard) while every unit test was green and an e2e
+// scenario that asserted the reload behavior already existed. The gates below close each hole
+// that let it through: grandfathering by format, scenarios with no machine link to the code
+// they guard, happy-path-only scenarios, persisted-format changes without a compatibility
+// requirement, prose e2e reports instead of receipts, coverage gaps buried in evidence tables,
+// and lessons with no executable check.
+/** Lifecycle perturbations a client-state / routing / session change must answer for. */
+export const DEFAULT_LIFECYCLE_VARIANTS = ['reload', 'deep-link', 'new-tab', 'relogin', 'history', 'token-expiry'];
+export const DEFAULT_SCENARIO_DIRS = ['.agents/e2e/scenarios'];
+export const DEFAULT_PERSISTED_STATE_APIS = ['localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'useLocalStorage', 'useSessionStorage', 'useStorage'];
+const splitList = (value) => value.split(/[\s,]+/).map((entry) => entry.trim()).filter((entry) => entry !== '');
+/** Parse the overlay <vv-quality-gates> section; undefined when the overlay has none. */
+export function parseQualityGates(overlayText) {
+    const xml = sectionText(overlayText, 'vv-quality-gates');
+    if (xml === undefined)
+        return undefined;
+    let root;
+    try {
+        root = parseXmlLite(xml);
+    }
+    catch {
+        return undefined;
+    }
+    const v2Since = childText(root, 'v2-since');
+    const list = (name, fallback, split = splitList) => {
+        const values = split(childText(root, name));
+        return values.length > 0 ? values : [...fallback];
+    };
+    return {
+        ...(/^\d{4}-\d{2}-\d{2}$/.test(v2Since) ? { v2Since } : {}),
+        // Paths and globs split on whitespace only: a comma is glob alternation ({a,b}).
+        scenarioDirs: list('scenario-dirs', DEFAULT_SCENARIO_DIRS, splitGlobs),
+        lifecycleSurfaces: splitGlobs(childText(root, 'lifecycle-surfaces')),
+        lifecycleVariants: list('lifecycle-variants', DEFAULT_LIFECYCLE_VARIANTS),
+        persistedStateApis: list('persisted-state-apis', DEFAULT_PERSISTED_STATE_APIS),
+    };
+}
+/** Parse a scenario markdown file's <scenario-guards> block into an index entry. */
+export function parseScenarioGuards(path, text) {
+    const entry = { path: normalizeRepoPath(path), guarded: false, guards: [], critical: false, regressionOf: [], lifecycle: [] };
+    const xml = sectionText(text, 'scenario-guards');
+    if (xml === undefined)
+        return entry;
+    let root;
+    try {
+        root = parseXmlLite(xml);
+    }
+    catch {
+        return entry;
+    }
+    entry.guards = splitGlobs(childText(root, 'paths'));
+    entry.guarded = entry.guards.length > 0;
+    entry.critical = /^(?:yes|true)$/i.test(childText(root, 'critical'));
+    entry.regressionOf = splitList(childText(root, 'regression-of'));
+    entry.lifecycle = splitList(childText(root, 'lifecycle')).map((value) => value.toLowerCase());
+    return entry;
+}
+/** Parse reviews/coverage-gaps.xml; problems are returned, never thrown. */
+export function parseCoverageGaps(text) {
+    let root;
+    try {
+        root = parseXmlLite(text);
+    }
+    catch (error) {
+        return { gaps: [], problems: [`reviews/coverage-gaps.xml is malformed (${error instanceof Error ? error.message : String(error)})`] };
+    }
+    const gaps = [];
+    const problems = [];
+    for (const child of root.children) {
+        if (!/^GAP-\d{3}$/.test(child.name)) {
+            problems.push(`<coverage-gaps> child <${child.name}> is not a GAP-NNN`);
+            continue;
+        }
+        const gap = {
+            id: child.name,
+            evidence: normalizeRepoPath(childText(child, 'evidence')),
+            quote: childText(child, 'quote'),
+            scenario: normalizeRepoPath(childText(child, 'scenario')),
+            reason: childText(child, 'reason'),
+            acceptedBy: childText(child, 'accepted-by'),
+        };
+        const missing = ['reason', 'accepted-by'].filter((name) => childText(child, name) === '');
+        if (gap.evidence === '' && gap.scenario === '')
+            missing.push('evidence or scenario');
+        if (gap.evidence !== '' && gap.quote === '')
+            missing.push('quote');
+        if (missing.length > 0)
+            problems.push(`<${child.name}> has no ${missing.map((name) => `<${name}>`).join(', ')}`);
+        gaps.push(gap);
+    }
+    return { gaps, problems };
+}
+function isNewPackage(options) {
+    if (options.firstApproval === true)
+        return true;
+    const since = options.qualityGates?.v2Since;
+    return since !== undefined && options.packageDate !== undefined && options.packageDate >= since;
+}
+/** The v2 enforcement predicate shared by the schema and the regression gates of a unique-tag spec. */
+function specEnforced(root, status, isNew) {
+    return isV2Tier(childrenNamed(root, 'tier')[0]) || childrenNamed(root, 'requirements')[0] !== undefined || status === 'draft' || isNew;
+}
+function push(verdict, asError, rule, message) {
+    if (asError)
+        verdict.errors.push({ rule, message });
+    else
+        verdict.warnings.push({ rule, message: `${message} (grandfathered package: warning only)` });
+}
+const SURFACE_RE = /\b(?:client-state|persisted-state|routing|navigation|session|auth|guard)\b/i;
+/** Why a spec owes a lifecycle matrix: a path on a lifecycle surface, or a REQ <surface> tag. */
+function lifecycleTriggers(root, gates) {
+    const out = [];
+    const patterns = (gates?.lifecycleSurfaces ?? []).map(globToRegExp);
+    if (patterns.length > 0) {
+        const hit = specPathEntries(root).map((entry) => normalizeRepoPath(entry.path)).find((path) => patterns.some((pattern) => pattern.test(path)));
+        if (hit !== undefined)
+            out.push(`path ${hit} is a lifecycle surface`);
+    }
+    for (const req of childrenOf(childAt(root, 'requirements')).filter((child) => REQUIREMENT_RE.test(child.name))) {
+        const surface = childText(req, 'surface');
+        if (SURFACE_RE.test(surface))
+            out.push(`${req.name} <surface> ${surface}`);
+    }
+    return out;
+}
+function scenarioListOf(node) {
+    return node === undefined ? [] : splitGlobs(childText(node, 'covered-by')).map(normalizeRepoPath);
+}
+/**
+ * A spec may name a scenario vv-plan has not written yet (scenario-first happens while planning,
+ * after spec approval), so a missing file is a warning here; spec_guard_approve refuses the PLAN
+ * while any scenario it names is missing, and scenario-unplanned makes the plan name it.
+ */
+function checkScenarioRefs(verdict, where, paths, index, rule) {
+    if (index === undefined)
+        return;
+    const known = new Set(index.map((entry) => entry.path));
+    for (const path of paths) {
+        if (!known.has(path))
+            verdict.warnings.push({ rule, message: `${where} names scenario ${path}, which does not exist yet — vv-plan writes it before plan approval (scenario-first); check the path if it should exist already` });
+    }
+}
+/**
+ * lifecycle-matrix: a spec on a lifecycle surface (client state, routing, guards, session)
+ * answers every lifecycle variant — reload, cold deep link, new tab, sign-out/in, history,
+ * token expiry — with the scenario that exercises it (<covered-by>) or an explicit
+ * <excluded> reason the operator approves with the spec. Happy-path AC never surface these.
+ */
+function lintLifecycleMatrix(root, verdict, enforce, options) {
+    const triggers = lifecycleTriggers(root, options.qualityGates);
+    const section = childAt(root, 'lifecycle');
+    if (triggers.length === 0 && section === undefined)
+        return;
+    const variants = options.qualityGates?.lifecycleVariants ?? [...DEFAULT_LIFECYCLE_VARIANTS];
+    if (section === undefined) {
+        push(verdict, enforce, 'lifecycle-matrix', `spec has no <lifecycle> but ${triggers.slice(0, 2).join('; ')} — answer ${variants.map((variant) => `<LC-${variant}>`).join(', ')} with <covered-by> scenario paths or an <excluded> reason`);
+        return;
+    }
+    for (const child of section.children) {
+        if (!/^LC-[a-z][a-z0-9-]*$/.test(child.name))
+            verdict.errors.push({ rule: 'lifecycle-matrix', message: `<lifecycle> child <${child.name}> is not LC-<variant>` });
+    }
+    const index = options.scenarioIndex;
+    for (const variant of variants) {
+        const entry = childAt(section, `LC-${variant}`);
+        const covered = scenarioListOf(entry);
+        const excluded = entry === undefined ? '' : childText(entry, 'excluded');
+        if (entry === undefined || (covered.length === 0 && excluded === '')) {
+            push(verdict, enforce, 'lifecycle-matrix', `<lifecycle> does not answer <LC-${variant}>: name the scenario that exercises it in <covered-by> or give an <excluded> reason`);
+            continue;
+        }
+        checkScenarioRefs(verdict, `<LC-${variant}>`, covered, index, 'lifecycle-matrix');
+        for (const path of covered) {
+            const scenario = index?.find((candidate) => candidate.path === path);
+            if (scenario !== undefined && scenario.guarded && !scenario.lifecycle.includes(variant)) {
+                verdict.warnings.push({ rule: 'lifecycle-matrix', message: `<LC-${variant}> names ${path}, whose <scenario-guards><lifecycle> does not list ${variant} — make sure its steps really perform it` });
+            }
+        }
+    }
+}
+/**
+ * persisted-state: a spec whose files read or write persisted client state (localStorage,
+ * sessionStorage, cookies, IndexedDB) declares each key it touches. A key whose stored format
+ * changes is a migration: it needs <compat> (how values written by the previous build are read
+ * or migrated) and a <covered-by> scenario that starts from storage in the previous format.
+ */
+function lintPersistedState(root, verdict, enforce, options) {
+    const files = options.persistedStateFiles ?? [];
+    const section = childAt(root, 'persisted-state');
+    if (files.length === 0 && section === undefined)
+        return;
+    if (section === undefined) {
+        push(verdict, enforce, 'persisted-state', `spec paths touch persisted client state (${files.slice(0, 3).join(', ')}${files.length > 3 ? ', …' : ''}) but the spec has no <persisted-state> — declare each key (PS-NNN with <key>, <store>, <format-change>) or <unchanged> with the reason`);
+        return;
+    }
+    const entries = section.children.filter((child) => /^PS-\d{3}$/.test(child.name));
+    for (const child of section.children) {
+        if (!/^PS-\d{3}$/.test(child.name) && child.name !== 'unchanged')
+            verdict.errors.push({ rule: 'persisted-state', message: `<persisted-state> child <${child.name}> is not a PS-NNN or <unchanged>` });
+    }
+    if (entries.length === 0 && childText(section, 'unchanged') === '') {
+        push(verdict, enforce, 'persisted-state', '<persisted-state> is empty: list PS-NNN keys or give <unchanged> with the reason no stored format changes');
+    }
+    for (const entry of entries) {
+        const missing = ['key', 'store', 'format-change'].filter((name) => childText(entry, name) === '');
+        if (missing.length > 0) {
+            push(verdict, enforce, 'persisted-state', `<${entry.name}> has no ${missing.map((name) => `<${name}>`).join(', ')}`);
+            continue;
+        }
+        if (!/^(?:yes|no)$/i.test(childText(entry, 'format-change'))) {
+            verdict.errors.push({ rule: 'persisted-state', message: `<${entry.name}><format-change> must be yes or no` });
+            continue;
+        }
+        if (/^yes$/i.test(childText(entry, 'format-change'))) {
+            const covered = scenarioListOf(entry);
+            if (childText(entry, 'compat') === '')
+                push(verdict, enforce, 'persisted-state', `<${entry.name}> changes the stored format of ${childText(entry, 'key')} but has no <compat>: values written by the previous build must be read or migrated, not silently replaced`);
+            if (covered.length === 0)
+                push(verdict, enforce, 'persisted-state', `<${entry.name}> changes the stored format of ${childText(entry, 'key')} but no <covered-by> scenario starts from storage in the previous format`);
+            checkScenarioRefs(verdict, `<${entry.name}>`, covered, options.scenarioIndex, 'persisted-state');
+        }
+    }
+}
+/** regression-lesson-missing: a fix for an escaped regression records the lesson with it. */
+function lintRegressionOf(root, verdict, enforce) {
+    const regression = childText(root, 'regression-of');
+    if (regression === '')
+        return;
+    if (lessonRefsOf(root).length === 0) {
+        push(verdict, enforce, 'regression-lesson-missing', `spec fixes a regression of ${regression} but references no lesson — vv-reflect records it in .vvoc/lessons (with <guard-scenario>) and <lessons> refs it`);
+    }
+}
+function matchesAny(globs, paths) {
+    const patterns = globs.map(globToRegExp);
+    return paths.find((path) => patterns.some((pattern) => pattern.test(path)));
+}
+/** The scenario paths the spec obliges the plan to run (lifecycle, persisted state). */
+function specScenarioObligations(spec) {
+    const out = [];
+    for (const entry of childrenOf(childAt(spec, 'lifecycle'))) {
+        for (const path of scenarioListOf(entry))
+            out.push({ path, why: `spec <${entry.name}>` });
+    }
+    for (const entry of childrenOf(childAt(spec, 'persisted-state')).filter((child) => /^PS-\d{3}$/.test(child.name))) {
+        for (const path of scenarioListOf(entry))
+            out.push({ path, why: `spec <${entry.name}>` });
+    }
+    return out;
+}
+const GAP_PHRASE_RE = /\b(?:no hard[- ]reload|without (?:a )?(?:hard[- ])?reload|no reload|not (?:re-?)?run|never (?:re-?)?run|not tested|untested|not covered|not exercised|not verified|(?<![0-9] )skipped)\b/i;
+/**
+ * The plan side of the regression gates:
+ * - scenario-carry: every guarded scenario whose <scenario-guards><paths> match the plan's task
+ *   files or the spec paths is in the plan (pinned at approval, receipted at close).
+ * - scenario-unplanned / lesson-guard-unplanned / regression-scenario-missing: the scenarios the
+ *   spec lifecycle and persisted-state entries, the referenced lessons, and the spec
+ *   <regression-of> name are in the plan.
+ * - At close: scenario-unrun / scenario-red (each plan scenario has a passing e2e/probe receipt
+ *   at HEAD, or a GAP the operator accepted), scenario-regression (baseline green, HEAD red —
+ *   never waivable), critical-baseline-missing, evidence-gap-unrecorded, e2e-report-unreceipted
+ *   and coverage-gap-record.
+ */
+function lintPlanRegressionGates(root, verdict, status, closing, options) {
+    const strict = status === 'draft' || isNewPackage(options);
+    const spec = parseSpecText(options.specText);
+    const planned = new Set(scenarioPathsOf(root));
+    const index = options.scenarioIndex;
+    const taskFiles = [...taskFilesOf(root).values()].flat();
+    const specPaths = spec === undefined ? [] : specPathEntries(spec).map((entry) => normalizeRepoPath(entry.path));
+    if (index !== undefined) {
+        const missing = [];
+        for (const scenario of index.filter((entry) => entry.guarded && !planned.has(entry.path))) {
+            const hit = matchesAny(scenario.guards, [...taskFiles, ...specPaths]);
+            if (hit !== undefined)
+                missing.push(`${scenario.path}${scenario.critical ? ' (critical)' : ''} via ${hit}`);
+        }
+        if (missing.length > 0) {
+            push(verdict, strict, 'scenario-carry', `the plan touches code that existing scenarios guard but does not run them: ${missing.join('; ')} — add them to the closeout regression task's <verification><scenario>`);
+        }
+    }
+    if (spec !== undefined) {
+        for (const obligation of specScenarioObligations(spec)) {
+            if (!planned.has(obligation.path))
+                push(verdict, strict, 'scenario-unplanned', `${obligation.why} is covered by ${obligation.path}, which no plan task names in <verification><scenario>`);
+        }
+        const regression = childText(spec, 'regression-of');
+        if (regression !== '' && index !== undefined) {
+            const id = regression.replace(/\/+$/, '').split('/').pop() ?? regression;
+            const hasRegressionScenario = index.some((entry) => planned.has(entry.path) && entry.regressionOf.some((value) => value.includes(id) || id.includes(value.replace(/\/+$/, '').split('/').pop() ?? value)));
+            if (!hasRegressionScenario)
+                push(verdict, strict, 'regression-scenario-missing', `spec fixes a regression of ${regression} but no plan scenario declares <scenario-guards><regression-of>${id}</regression-of> — the escaped scenario must become an executable gate`);
+        }
+    }
+    if (options.lessonIndex !== undefined) {
+        const refs = new Set([...lessonRefsOf(root), ...(spec === undefined ? [] : lessonRefsOf(spec))]);
+        for (const lesson of options.lessonIndex.filter((entry) => refs.has(entry.slug))) {
+            for (const path of (lesson.guardScenarios ?? []).map(normalizeRepoPath)) {
+                if (!planned.has(path))
+                    push(verdict, strict, 'lesson-guard-unplanned', `lesson ${lesson.slug} is guarded by ${path}, which the plan does not run`);
+            }
+        }
+    }
+    if (!closing)
+        return;
+    const receipts = options.receipts ?? [];
+    const actor = receipts.filter((receipt) => ['e2e', 'probe'].includes((receipt.kind ?? '').toLowerCase()));
+    const parsedGaps = options.coverageGapsText === undefined ? { gaps: [], problems: [] } : parseCoverageGaps(options.coverageGapsText);
+    for (const problem of parsedGaps.problems)
+        verdict.errors.push({ rule: 'coverage-gap-record', message: problem });
+    const gaps = parsedGaps.gaps;
+    const owners = new Map();
+    for (const task of collect(root, /^T-\d{3}$/)) {
+        for (const verification of collect(task, /^verification$/)) {
+            for (const scenario of childrenNamed(verification, 'scenario')) {
+                const path = normalizeRepoPath(scenario.text ?? '');
+                if (path !== '')
+                    owners.set(path, [...(owners.get(path) ?? []), task.name]);
+            }
+        }
+    }
+    const baseline = options.baselineOid?.trim().toLowerCase() ?? '';
+    for (const path of planned) {
+        const runs = actor.filter((receipt) => (receipt.scenario !== undefined && normalizeRepoPath(receipt.scenario) === path)
+            || (receipt.scenario === undefined && receipt.task_id !== undefined && (owners.get(path) ?? []).includes(receipt.task_id)));
+        // A baseline run is marked by the executor (baseline: true, run before its first code commit) or
+        // ran exactly at the plan approval commit; sibling sessions move the branch, so the flag is the norm.
+        const isBaseline = (receipt) => receipt.baseline === true || (baseline !== '' && (receipt.head_oid ?? '').trim().toLowerCase() === baseline);
+        const atHead = runs.filter((receipt) => !isBaseline(receipt));
+        const atBaseline = runs.filter(isBaseline);
+        const lastHead = atHead[atHead.length - 1];
+        const lastBaseline = atBaseline[atBaseline.length - 1];
+        const critical = index?.find((entry) => entry.path === path)?.critical === true;
+        if (critical && atBaseline.length === 0) {
+            verdict.warnings.push({ rule: 'critical-baseline-missing', message: `critical scenario ${path} has no baseline run (receipt with baseline: true, before the package's first code commit) — a HEAD failure cannot be told apart from a pre-existing one` });
+        }
+        if (lastHead !== undefined && lastHead.exit_code === 0)
+            continue;
+        if (lastHead !== undefined && lastBaseline !== undefined && lastBaseline.exit_code === 0) {
+            verdict.errors.push({ rule: 'scenario-regression', message: `scenario ${path} passed on the baseline (pre-change code) and fails at HEAD — this package broke it; a coverage gap cannot waive a regression` });
+            continue;
+        }
+        if (gaps.some((gap) => gap.scenario === path))
+            continue;
+        if (lastHead === undefined)
+            push(verdict, strict || critical, 'scenario-unrun', `scenario ${path} has no e2e/probe receipt at HEAD — run it (receipt kind e2e with scenario) or record a GAP in reviews/coverage-gaps.xml the operator accepts`);
+        else
+            push(verdict, strict || critical, 'scenario-red', `scenario ${path} fails at HEAD (last receipt exit ${lastHead.exit_code}) — fix the code, or if it also fails at the baseline record a GAP the operator accepts`);
+    }
+    const unrecorded = [];
+    for (const review of options.reviewTexts ?? []) {
+        const reviewPath = normalizeRepoPath(review.path);
+        review.text.split('\n').forEach((line, offset) => {
+            const match = GAP_PHRASE_RE.exec(line);
+            if (match === null)
+                return;
+            const covered = gaps.some((gap) => gap.evidence === reviewPath && gap.quote !== '' && line.toLowerCase().includes(gap.quote.toLowerCase()));
+            if (!covered)
+                unrecorded.push(`${reviewPath}:${offset + 1} "${match[0]}"`);
+        });
+    }
+    if (unrecorded.length > 0) {
+        push(verdict, strict, 'evidence-gap-unrecorded', `evidence declares coverage gaps no GAP records: ${unrecorded.slice(0, 5).join(', ')}${unrecorded.length > 5 ? ` (+${unrecorded.length - 5} more)` : ''} — record each in reviews/coverage-gaps.xml (<evidence>, <quote>, <reason>, <accepted-by>) and get the operator's acceptance, or run what was skipped`);
+    }
+    const e2eReports = (options.reviewTexts ?? []).filter((review) => /(?:^|\/)[^/]*(?:e2e|actor-run|browser)[^/]*\.md$/i.test(review.path));
+    if (e2eReports.length > 0 && actor.length === 0) {
+        push(verdict, strict, 'e2e-report-unreceipted', `${e2eReports.map((review) => review.path).join(', ')} reports actor runs but receipts.jsonl has no kind e2e/probe receipt — a prose report is not evidence; append one receipt per scenario run (kind, scenario, head_oid, exit_code)`);
+    }
 }
