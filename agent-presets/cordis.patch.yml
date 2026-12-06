@@ -248,6 +248,27 @@
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
             name: '@deepseek-ai/dsh-tool-goal'
+          # Scoped here instead of host-global (profile patch disables the host
+          # row): the vv instrumentation belongs to controllers, not to plain
+          # sessions or subagents. Config restated from the bundle patch.
+          - id: vv-spec-guard
+            name: dsh-vv-spec-guard
+            config:
+              enabled: true
+              probeTool: true
+              approveTool: true
+              evidenceTool: true
+              verdictMaxChars: 200
+          # Managed sessions: moved from host-global into the controller
+          # presets; vv-worker children and plain standard sessions do not
+          # carry them (vv policy: only controllers spawn managed sessions).
+          - id: managed-sessions
+            name: dsh-managed-sessions
+            config:
+              allowedRoots: []
+              inheritSandbox: true
+              inheritPreset: true
+              registerSkill: true
           - id: planning
             name: cordis:group
             group: true
@@ -307,9 +328,9 @@
               # `modelSelection` + `modelDiscovery` expose the optional
               # provider/model/reasoning_effort fields on the tool and register
               # `list_subagent_models`. The review protocol needs them: review
-              # agents are SUBAGENTS on other families — primary
+              # agents are SUBAGENTS on other provider families — primary
               # openrouter/openai/gpt-6-luna (effort high), adversarial
-              # cursor/grok-4.7 (effort high) — while the implementer keeps the
+              # cursor/composer-2.5 (no effort; only the fast parameter) — while the implementer keeps the
               # pinned fast route above as its default. Those routes must also be
               # authorized for subagents by the Host route policy
               # (`allowedModels` in the profile patch); otherwise per-call
@@ -408,11 +429,13 @@
         id: standard-browser
         name: 'Standard + браузерные субагенты'
         description: >-
-          Полный кодинг-агент как в стандартном режиме, плюс инструмент
-          subagent_browser: браузерные субагенты на DeepSeek Flash (принимает
-          изображения), которые собираются из дочернего пресета
-          browser-subagent; chrome_* приходят к ним host-глобально. Несколько
-          таких субагентов работают параллельно, каждый в своём окне Chrome.
+          Полный кодинг-агент как в стандартном режиме, плюс два инструмента для
+          браузерных субагентов на DeepSeek Flash (принимает изображения):
+          subagent_browser (дети — пресет browser-subagent, работают через
+          chrome_* в своём окне Chrome) и subagent_browser_harness (дети — пресет
+          browser-harness из бандла dsh-browser-harness-preset, работают через
+          MCP-сервер browser-harness поверх вашего залогиненного Chrome).
+          Несколько таких субагентов работают параллельно.
         order: 6
         plugins:
           - id: persona
@@ -542,6 +565,26 @@
                   provider: spawn
                   toolName: subagent_browser
                   agentPreset: browser-subagent
+                  agentOptions:
+                    provider: deepseek-account
+                    model: deepseek-flash
+                    reasoningEffort: max
+              # Второй браузерный канал: ребёнок собирается пресетом
+              # `browser-harness` из бандла dsh-browser-harness-preset и работает
+              # не через chrome_*, а через MCP-сервер browser-harness
+              # (29 тулов mcp__browser_harness__browser_*) поверх ТОГО ЖЕ
+              # залогиненного Chrome пользователя — то есть с доступом к личным
+              # аккаунтам. Строка не влияет на subagent_browser выше: это два
+              # независимых инструмента, и chrome_* продолжают приходить ребёнку
+              # host-глобально. Требует `uv tool install --python 3.13
+              # 'browser-harness[mcp]'` и разового Allow в Chrome; при ошибке
+              # setup ребёнок возвращает её родителю через send_message.
+              - id: tool-subagent-browser-harness
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: subagent_browser_harness
+                  agentPreset: browser-harness
                   agentOptions:
                     provider: deepseek-account
                     model: deepseek-flash
@@ -772,6 +815,27 @@
             name: '@deepseek-ai/dsh-command-goal'
           - id: tool-goal
             name: '@deepseek-ai/dsh-tool-goal'
+          # Scoped here instead of host-global (profile patch disables the host
+          # row): the vv instrumentation belongs to controllers, not to plain
+          # sessions or subagents. Config restated from the bundle patch.
+          - id: vv-spec-guard
+            name: dsh-vv-spec-guard
+            config:
+              enabled: true
+              probeTool: true
+              approveTool: true
+              evidenceTool: true
+              verdictMaxChars: 200
+          # Managed sessions: moved from host-global into the controller
+          # presets; vv-worker children and plain standard sessions do not
+          # carry them (vv policy: only controllers spawn managed sessions).
+          - id: managed-sessions
+            name: dsh-managed-sessions
+            config:
+              allowedRoots: []
+              inheritSandbox: true
+              inheritPreset: true
+              registerSkill: true
           - id: planning
             name: cordis:group
             group: true
@@ -831,8 +895,8 @@
               #
               # `modelSelection` + `modelDiscovery` are enabled for the same
               # reason as in vv-controller: the review protocol spawns review
-              # SUBAGENTS on other families (openrouter/openai/gpt-6-luna high,
-              # cursor/grok-4.7 high) over the implementer default pinned above.
+              # SUBAGENTS on other provider families (openrouter/openai/gpt-6-luna high,
+              # cursor/composer-2.5 no effort) over the implementer default pinned above.
               # The routes need Host authorization (`allowedModels` in the
               # profile patch) before per-call selection is accepted.
               #
