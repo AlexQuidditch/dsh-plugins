@@ -53,8 +53,8 @@ const exec = { agent: { session: { header: { cwd: FOUNDATION } } }, signal: new 
 let failures = 0
 for (const [relative, expectation] of [
   ['.vvoc/specs/archive/2026-11-04-schools-instructor-subject-scopes-20261105T1719/', 'both'],
-  ['.vvoc/specs/2026-11-07-schools-widget-unification/', 'spec-at-least'],
-  ['.vvoc/specs/2026-11-07-schools-widget-unification/spec.xml', 'single'],
+  ['.vvoc/specs/archive/2026-11-07-schools-widget-unification-20261108T0055/', 'spec-at-least'],
+  ['.vvoc/specs/archive/2026-11-07-schools-widget-unification-20261108T0055/spec.xml', 'single'],
 ]) {
   const out = await probe.execute({ path: relative }, exec)
   console.log(`=== ${relative}`)

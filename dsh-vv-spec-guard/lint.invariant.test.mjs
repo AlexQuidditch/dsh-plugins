@@ -29,5 +29,24 @@ check('verified not flagged', !v.errors.some(e => e.message.includes('IV-002')))
 check('waived not flagged', !v.errors.some(e => e.message.includes('IV-003')))
 check('only one error', v.errors.length === 1)
 
+// Blocking BUDGET: a change can surface far more obligations than one plan can discharge
+// (33 was observed on a real shared symbol). Beyond the budget the items stay VISIBLE as
+// warnings instead of stopping work, and the ledger is never silently ignored.
+const manyPending = `
+<invariant-verification>
+${Array.from({ length: 8 }, (_, i) => `  <IV-00${i + 1}><invariant>guarantee ${i + 1}</invariant><status>pending</status></IV-00${i + 1}>`).join('\n')}
+</invariant-verification>`
+const budgetVerdict = lintInvariantVerification(manyPending)
+check('budget blocks only up to the cap', budgetVerdict.errors.length === 5)
+check('beyond-budget items are warned, not dropped', budgetVerdict.warnings.filter((w) => w.rule === 'unverified-invariant-budget').length === 3)
+check('budget-exceeded summary is emitted', budgetVerdict.warnings.some((w) => w.rule === 'invariant-budget-exceeded' && w.message.includes('8 pending')))
+
+const zeroBudget = lintInvariantVerification(manyPending, { maxBlocking: 0 })
+check('maxBlocking=0 blocks nothing', zeroBudget.errors.length === 0)
+check('maxBlocking=0 lists ids as advisory', zeroBudget.warnings.some((w) => w.rule === 'unverified-invariant-advisory' && w.message.includes('IV-001')))
+
+const raisedBudget = lintInvariantVerification(manyPending, { maxBlocking: 10 })
+check('raising the budget blocks all of them', raisedBudget.errors.length === 8 && raisedBudget.warnings.length === 0)
+
 console.log(`\n${pass} passed, ${fail} failed`)
 process.exit(fail ? 1 : 0)

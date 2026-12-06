@@ -97,6 +97,12 @@ export interface CensusLintData {
     fanoutMode?: 'warn' | 'error';
     /** cascade-concentration threshold (shared-surface deletes/renames in one task). */
     cascadeThreshold?: number;
+    /**
+     * Gitlink (submodule) paths at the census ref. A spec <paths> delete entry under one of
+     * them cannot be a census input (the census worktree has no submodule files), so
+     * census-input-mismatch exempts it.
+     */
+    submodulePaths?: string[];
 }
 /** Options for lintSpec. */
 export interface SpecLintOptions extends LintApprovalOptions {
@@ -104,12 +110,74 @@ export interface SpecLintOptions extends LintApprovalOptions {
     status?: string;
     /** P1: host-supplied census data for the cross-scope rules. */
     census?: CensusLintData;
+    /** Host-parsed repo overlay policy (tier-signals, verify-profiles); tier-floor is silent without it. */
+    tierPolicy?: RepoTierPolicy;
+    /** Approved spec.xml digests a later approval replaced (approvals.json `superseded`). */
+    supersededSpecDigests?: string[];
+    /** Host-read program package node for a spec with <program> + <package-id>. */
+    programLink?: ProgramLinkData;
+    /** Host-read .vvoc/lessons/index.xml entries (with file existence); lesson rules are silent without it. */
+    lessonIndex?: LessonIndexEntry[];
+}
+/** One .vvoc/lessons/index.xml entry as the lesson rules need it. */
+export interface LessonIndexEntry {
+    slug: string;
+    path: string;
+    /** Repo-relative globs from <applies-to-paths> (empty for a lesson that is not path-bound). */
+    appliesToPaths: string[];
+    /** Host: the entry's lesson file exists. */
+    exists?: boolean;
+}
+/** What the host found for a spec's <program> / <package-id> link. */
+export interface ProgramLinkData {
+    /** program.xml was read and parsed. */
+    found: boolean;
+    /** The P node named by <package-id>, when present in the program. */
+    node?: {
+        status: string;
+        /** False when the node's <spec> names another path; absent when not comparable (archived spec). */
+        specPathMatches?: boolean;
+        depends: Array<{
+            id: string;
+            status: string;
+        }>;
+    };
 }
 /** One receipts.jsonl line as far as the lint engine needs it (§L). */
 export interface ReceiptLike {
     task_id?: string;
+    ac_id?: string;
     command?: string;
     exit_code?: number;
+    /** Actor-run receipts: e2e | probe (absent for command receipts). */
+    kind?: string;
+    /** `git rev-parse HEAD` when the receipt was written. */
+    head_oid?: string;
+    /** Actor-run receipts: the scenario file the run executed. */
+    scenario?: string;
+    /** ISO-8601 time the receipt was written. */
+    ts?: string;
+}
+/** Host-computed approval pin of one plan scenario file (scenario:<path> in approvals.json). */
+export interface ScenarioPin {
+    /** Repo-relative scenario path as the plan names it. */
+    path: string;
+    /** Digest recorded by spec_guard_approve; absent when the scenario was never pinned. */
+    approvedSha256?: string;
+    /** Digest of the file now; absent when the file is missing. */
+    currentSha256?: string;
+}
+/**
+ * Host-computed freshness of one task's code: the last commit touching the task's
+ * <file> paths and which actor-receipt head_oids descend from it. The engine never
+ * runs git; it only intersects these sets.
+ */
+export interface ActorRunFreshness {
+    task_id: string;
+    /** Last commit touching the task's files; absent when none (unresolved or uncommitted). */
+    last_change_oid?: string;
+    /** Distinct actor-receipt head_oids at or after last_change_oid. */
+    fresh_heads: string[];
 }
 /** Options for lintPlan. */
 export interface PlanLintOptions extends LintApprovalOptions {
@@ -123,6 +191,12 @@ export interface PlanLintOptions extends LintApprovalOptions {
     checkReceipts?: boolean;
     /** P1: host-supplied census data (spec-pinned set) for census-incomplete. */
     census?: CensusLintData;
+    /** Approval pins of every scenario the plan names (host-computed). */
+    scenarioPins?: ScenarioPin[];
+    /** Per-task code freshness for actor-run receipts (host-computed from git). */
+    actorRunFreshness?: ActorRunFreshness[];
+    /** Host-read .vvoc/lessons/index.xml entries (with file existence). */
+    lessonIndex?: LessonIndexEntry[];
 }
 /**
  * Lint one spec.xml against the vv-spec contract.
@@ -151,6 +225,42 @@ export declare function lintSpec(text: string, options?: SpecLintOptions): LintV
  * `exit_code: 0`.
  */
 export declare function lintPlan(text: string, options?: PlanLintOptions): LintVerdict;
+/** One path signal from the repo overlay: paths matching its globs raise the tier floor. */
+export interface TierSignal {
+    id: string;
+    floor: number;
+    label: string;
+    /** Verify profile a spec must pin when this signal fires ('' when the signal implies none). */
+    profile: string;
+    globs: string[];
+    patterns: RegExp[];
+}
+/** The repo's tier and verify-profile policy, parsed from .dsh/overlays/repo-runtime.md. */
+export interface RepoTierPolicy {
+    signals: TierSignal[];
+    exclude: RegExp[];
+    allowedProfiles: string[];
+}
+/** verify-overlay.sh profiles when the overlay does not list them. */
+export declare const DEFAULT_VERIFY_PROFILES: readonly string[];
+/**
+ * Repo-relative glob → anchored RegExp. `**` spans directories (`**\/` also matches
+ * zero directories), `*` and `?` stay inside one segment, `{a,b}` is alternation.
+ */
+export declare function globToRegExp(glob: string): RegExp;
+/**
+ * Parse the overlay's <tier-signals> (signal-* entries with floor, label, optional
+ * profile and newline-separated globs; a shared <exclude>) and <verify-profiles>
+ * (<allowed-profiles>, comma-separated). Undefined when the overlay has no
+ * <tier-signals>: the tier-floor rule then stays silent rather than guessing.
+ */
+export declare function parseRepoTierPolicy(overlayText: string): RepoTierPolicy | undefined;
+/** Parse .vvoc/lessons/index.xml into entries (empty for an unparsable index). */
+export declare function parseLessonIndex(text: string): LessonIndexEntry[];
+/** Host helper: the scenario paths a plan names (empty for an unparsable plan). */
+export declare function planScenarioPaths(planText: string): string[];
+/** Host helper: each task's <file> paths (empty for an unparsable plan). */
+export declare function planTaskFiles(planText: string): Map<string, string[]>;
 /**
  * program-dag (PROGRAM lint): the package DAG is acyclic, every dep-P ref resolves to
  * a declared P node, and every charter component is owned by exactly one package.
@@ -167,7 +277,21 @@ export declare function lintAddendum(text: string, _options?: SpecLintOptions): 
  * discharged (verified/waived) blocks plan-close. A behavioral GRACE invariant surfaced as
  * at-risk becomes a tracked obligation; it cannot be silently ignored. Pure text check.
  */
-export declare function lintInvariantVerification(text: string, _options?: SpecLintOptions): LintVerdict;
+/** Cap on blocking pending obligations; the rest are reported without stopping the close. */
+export declare const DEFAULT_MAX_BLOCKING_OBLIGATIONS = 5;
+/**
+ * unverified-invariant with a BLOCKING BUDGET.
+ *
+ * The first version made every pending obligation a hard error. That is correct per-item and
+ * wrong in aggregate: one change to a shared symbol surfaced 33 behavioral invariants in the
+ * real corpus, and 3675 behavioral invariants exist repo-wide. A gate that stops work on all
+ * of them gets bypassed, so the budget keeps the signal (a handful of genuinely load-bearing
+ * obligations must be discharged) while the remainder are listed as warnings with their ids —
+ * visible, not silently dropped. `maxBlocking` is host-configurable; 0 disables blocking.
+ */
+export declare function lintInvariantVerification(text: string, options?: SpecLintOptions & {
+    maxBlocking?: number;
+}): LintVerdict;
 /** Fixed risk-category order (hive's five categories, vv-adapted). */
 export declare const PLAN_RISK_CATEGORIES: readonly ["auth_secrets_permissions", "destructive_data_schema", "public_compatibility", "concurrency_recovery_ownership", "deployment_release_supply_chain"];
 /** One of the five §N risk categories. */

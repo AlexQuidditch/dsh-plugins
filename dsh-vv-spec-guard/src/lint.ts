@@ -247,6 +247,12 @@ export interface CensusLintData {
   fanoutMode?: 'warn' | 'error'
   /** cascade-concentration threshold (shared-surface deletes/renames in one task). */
   cascadeThreshold?: number
+  /**
+   * Gitlink (submodule) paths at the census ref. A spec <paths> delete entry under one of
+   * them cannot be a census input (the census worktree has no submodule files), so
+   * census-input-mismatch exempts it.
+   */
+  submodulePaths?: string[]
 }
 
 /** Options for lintSpec. */
@@ -255,13 +261,76 @@ export interface SpecLintOptions extends LintApprovalOptions {
   status?: string
   /** P1: host-supplied census data for the cross-scope rules. */
   census?: CensusLintData
+  /** Host-parsed repo overlay policy (tier-signals, verify-profiles); tier-floor is silent without it. */
+  tierPolicy?: RepoTierPolicy
+  /** Approved spec.xml digests a later approval replaced (approvals.json `superseded`). */
+  supersededSpecDigests?: string[]
+  /** Host-read program package node for a spec with <program> + <package-id>. */
+  programLink?: ProgramLinkData
+  /** Host-read .vvoc/lessons/index.xml entries (with file existence); lesson rules are silent without it. */
+  lessonIndex?: LessonIndexEntry[]
+}
+
+/** One .vvoc/lessons/index.xml entry as the lesson rules need it. */
+export interface LessonIndexEntry {
+  slug: string
+  path: string
+  /** Repo-relative globs from <applies-to-paths> (empty for a lesson that is not path-bound). */
+  appliesToPaths: string[]
+  /** Host: the entry's lesson file exists. */
+  exists?: boolean
+}
+
+/** What the host found for a spec's <program> / <package-id> link. */
+export interface ProgramLinkData {
+  /** program.xml was read and parsed. */
+  found: boolean
+  /** The P node named by <package-id>, when present in the program. */
+  node?: {
+    status: string
+    /** False when the node's <spec> names another path; absent when not comparable (archived spec). */
+    specPathMatches?: boolean
+    depends: Array<{ id: string; status: string }>
+  }
 }
 
 /** One receipts.jsonl line as far as the lint engine needs it (§L). */
 export interface ReceiptLike {
   task_id?: string
+  ac_id?: string
   command?: string
   exit_code?: number
+  /** Actor-run receipts: e2e | probe (absent for command receipts). */
+  kind?: string
+  /** `git rev-parse HEAD` when the receipt was written. */
+  head_oid?: string
+  /** Actor-run receipts: the scenario file the run executed. */
+  scenario?: string
+  /** ISO-8601 time the receipt was written. */
+  ts?: string
+}
+
+/** Host-computed approval pin of one plan scenario file (scenario:<path> in approvals.json). */
+export interface ScenarioPin {
+  /** Repo-relative scenario path as the plan names it. */
+  path: string
+  /** Digest recorded by spec_guard_approve; absent when the scenario was never pinned. */
+  approvedSha256?: string
+  /** Digest of the file now; absent when the file is missing. */
+  currentSha256?: string
+}
+
+/**
+ * Host-computed freshness of one task's code: the last commit touching the task's
+ * <file> paths and which actor-receipt head_oids descend from it. The engine never
+ * runs git; it only intersects these sets.
+ */
+export interface ActorRunFreshness {
+  task_id: string
+  /** Last commit touching the task's files; absent when none (unresolved or uncommitted). */
+  last_change_oid?: string
+  /** Distinct actor-receipt head_oids at or after last_change_oid. */
+  fresh_heads: string[]
 }
 
 /** Options for lintPlan. */
@@ -276,6 +345,12 @@ export interface PlanLintOptions extends LintApprovalOptions {
   checkReceipts?: boolean
   /** P1: host-supplied census data (spec-pinned set) for census-incomplete. */
   census?: CensusLintData
+  /** Approval pins of every scenario the plan names (host-computed). */
+  scenarioPins?: ScenarioPin[]
+  /** Per-task code freshness for actor-run receipts (host-computed from git). */
+  actorRunFreshness?: ActorRunFreshness[]
+  /** Host-read .vvoc/lessons/index.xml entries (with file existence). */
+  lessonIndex?: LessonIndexEntry[]
 }
 
 /**
@@ -448,6 +523,16 @@ export function lintSpec(text: string, options: SpecLintOptions = {}): LintVerdi
     }
   }
 
+  // Spec schema v2 (unique-tag only): persisted tier, REQ-NNN requirements, Tier 3
+  // sections, and the final-census input check.
+  lintSpecSchema(root, verdict, status, options.tierPolicy)
+  lintCensusInputs(root, verdict, options.census)
+  lintAmendments(root, verdict, status, options.supersededSpecDigests)
+  lintProgramLink(root, verdict, status, options.programLink)
+  if (options.lessonIndex !== undefined) {
+    lintLessonRefs(root, verdict, status, options.lessonIndex, specPathEntries(root).map((entry) => normalizeRepoPath(entry.path)))
+  }
+
   // P1 cross-scope rules (generation-neutral). impact-present is paths-based and
   // always runs; the census-dependent rules need host-supplied values.
   lintImpactPresent(root, verdict)
@@ -596,12 +681,924 @@ export function lintPlan(text: string, options: PlanLintOptions = {}): LintVerdi
     }
   }
 
+  lintRequirementCoverage(root, verdict, options.specText)
+  lintConsumerContractCoverage(root, verdict, options.specText)
+  lintPlanVerifyProfile(root, verdict, options.specText)
+  lintPlanPathsSubset(root, verdict, options.specText, status)
+  if (options.lessonIndex !== undefined) {
+    const planRefs = lintLessonRefs(root, verdict, status, options.lessonIndex, [...taskFilesOf(root).values()].flat())
+    const spec = parseSpecText(options.specText)
+    const missing = spec === undefined ? [] : lessonRefsOf(spec).filter((slug) => !planRefs.includes(slug))
+    if (missing.length > 0) {
+      verdict.warnings.push({ rule: 'lesson-carry', message: `plan <lessons> drops spec lesson(s) ${missing.join(', ')} — the plan carries every spec lesson so packets and reviewers receive it` })
+    }
+  }
+  lintE2eScenarioCoverage(root, verdict, options.specText)
+  if (requireReceipts) lintRequirementAttainment(root, verdict, options.specText, options.receipts ?? [])
+  if (requireReceipts) lintRequirementE2eEvidence(root, verdict, options.specText, options.receipts ?? [], options.actorRunFreshness)
+  if (status === 'approved') lintScenarioPins(root, verdict, options)
   // P1 census-incomplete (PLAN lint): plan <deletes>/<renames> ⊆ spec-pinned set.
   if (options.census !== undefined) lintCensusIncomplete(root, verdict, options.census)
   // P3 plan cross-scope rules (generation-neutral).
   lintConsumerCoverage(root, verdict, options.specText)
   lintCascadeConcentration(root, verdict, options.census?.cascadeThreshold)
   return verdict
+}
+
+// ── Spec schema v2: tier, requirements, Tier 3 sections, census inputs ────────
+
+const REQUIREMENT_RE = /^REQ-\d{3}$/
+const CONTRACT_RE = /^CON-\d{3}$/
+const INVARIANT_RE = /^INV-\d{3}$/
+const FAILURE_MODE_RE = /^FM-\d{3}$/
+/** Paths whose change needs a migration strategy at Tier 3. */
+const MIGRATION_SURFACE_RE = /(?:^|\/)(?:db\/schemas|migrations|drizzle)(?:\/|$)|\.sql$/i
+
+/** First child with this name, tolerating an absent parent. */
+function childAt(node: XmlNode | undefined, name: string): XmlNode | undefined {
+  return node === undefined ? undefined : childrenNamed(node, name)[0]
+}
+
+/** Children of a possibly absent element. */
+function childrenOf(node: XmlNode | undefined): XmlNode[] {
+  return node?.children ?? []
+}
+
+/** Trimmed direct text of the first child with this name ('' when absent). */
+function childText(node: XmlNode, name: string): string {
+  return (childrenNamed(node, name)[0]?.text ?? '').trim()
+}
+
+/** True when the element or any descendant carries text. */
+function hasContent(node: XmlNode | undefined): boolean {
+  if (node === undefined) return false
+  if ((node.text ?? '').trim() !== '') return true
+  return node.children.some((child) => hasContent(child))
+}
+
+/** The spec's <paths> entries with their role. */
+function specPathEntries(root: XmlNode): Array<{ path: string; role: string }> {
+  const pathsEl = childrenNamed(root, 'paths')[0]
+  if (pathsEl === undefined) return []
+  const out: Array<{ path: string; role: string }> = []
+  for (const entry of pathsEl.children) {
+    const value = childText(entry, 'path')
+    if (value !== '') out.push({ path: value, role: childText(entry, 'role') })
+  }
+  return out
+}
+
+function normalizeRepoPath(value: string): string {
+  return value.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '')
+}
+
+/** Pre-v2 specs name the tier as text: <tier>formal</tier>. */
+const LEGACY_TIER_NAMES: Readonly<Record<string, string>> = { sketch: '1', standard: '2', formal: '3' }
+
+/** True when <tier> uses the v2 form (a <level> child), not the pre-v2 name text. */
+function isV2Tier(tier: XmlNode | undefined): boolean {
+  return tier !== undefined && childrenNamed(tier, 'level').length > 0
+}
+
+/** The tier level declared by a spec ('' when absent); a pre-v2 tier name maps to its level. */
+function specTierLevel(root: XmlNode): string {
+  const tier = childrenNamed(root, 'tier')[0]
+  if (tier === undefined) return ''
+  if (isV2Tier(tier)) return childText(tier, 'level')
+  return LEGACY_TIER_NAMES[(tier.text ?? '').trim().toLowerCase()] ?? ''
+}
+
+// ── Repo tier policy (overlay <tier-signals> + <verify-profiles>) ─────────────
+
+/** One path signal from the repo overlay: paths matching its globs raise the tier floor. */
+export interface TierSignal {
+  id: string
+  floor: number
+  label: string
+  /** Verify profile a spec must pin when this signal fires ('' when the signal implies none). */
+  profile: string
+  globs: string[]
+  patterns: RegExp[]
+}
+
+/** The repo's tier and verify-profile policy, parsed from .dsh/overlays/repo-runtime.md. */
+export interface RepoTierPolicy {
+  signals: TierSignal[]
+  exclude: RegExp[]
+  allowedProfiles: string[]
+}
+
+/** verify-overlay.sh profiles when the overlay does not list them. */
+export const DEFAULT_VERIFY_PROFILES: readonly string[] = ['baseline', 'domain-feature', 'platform-extension', 'migration', 'app-assembly']
+
+/**
+ * Repo-relative glob → anchored RegExp. `**` spans directories (`**\/` also matches
+ * zero directories), `*` and `?` stay inside one segment, `{a,b}` is alternation.
+ */
+export function globToRegExp(glob: string): RegExp {
+  let out = ''
+  let depth = 0
+  for (let index = 0; index < glob.length; index++) {
+    const char = glob[index]
+    if (char === '*') {
+      if (glob[index + 1] === '*') {
+        if (glob[index + 2] === '/') {
+          out += '(?:.*/)?'
+          index += 2
+        } else {
+          out += '.*'
+          index += 1
+        }
+      } else {
+        out += '[^/]*'
+      }
+    } else if (char === '?') {
+      out += '[^/]'
+    } else if (char === '{') {
+      depth += 1
+      out += '(?:'
+    } else if (char === '}' && depth > 0) {
+      depth -= 1
+      out += ')'
+    } else if (char === ',' && depth > 0) {
+      out += '|'
+    } else {
+      out += char.replace(/[.+^$()|[\]\\]/g, '\\$&')
+    }
+  }
+  return new RegExp(`^${out}$`)
+}
+
+function sectionText(text: string, tag: string): string | undefined {
+  const start = text.indexOf(`<${tag}>`)
+  const end = text.indexOf(`</${tag}>`, start)
+  if (start < 0 || end < 0) return undefined
+  return text.slice(start, end + tag.length + 3)
+}
+
+const splitGlobs = (value: string): string[] => value.split(/\s+/).map((entry) => entry.trim()).filter((entry) => entry !== '')
+
+/**
+ * Parse the overlay's <tier-signals> (signal-* entries with floor, label, optional
+ * profile and newline-separated globs; a shared <exclude>) and <verify-profiles>
+ * (<allowed-profiles>, comma-separated). Undefined when the overlay has no
+ * <tier-signals>: the tier-floor rule then stays silent rather than guessing.
+ */
+export function parseRepoTierPolicy(overlayText: string): RepoTierPolicy | undefined {
+  const signalsXml = sectionText(overlayText, 'tier-signals')
+  if (signalsXml === undefined) return undefined
+  const root = parseXmlLite(signalsXml)
+  const signals: TierSignal[] = []
+  for (const entry of root.children.filter((child) => child.name.startsWith('signal-'))) {
+    const floor = Number(childText(entry, 'floor'))
+    if (!Number.isInteger(floor) || floor < 1 || floor > 3) continue
+    const globs = splitGlobs(childText(entry, 'globs'))
+    signals.push({
+      id: entry.name,
+      floor,
+      label: childText(entry, 'label'),
+      profile: childText(entry, 'profile'),
+      globs,
+      patterns: globs.map(globToRegExp),
+    })
+  }
+  const exclude = splitGlobs(childText(root, 'exclude')).map(globToRegExp)
+  const profilesXml = sectionText(overlayText, 'allowed-profiles')
+  const allowed = profilesXml === undefined
+    ? [...DEFAULT_VERIFY_PROFILES]
+    : (parseXmlLite(profilesXml).text ?? '').split(',').map((value) => value.trim()).filter((value) => value !== '')
+  return { signals, exclude, allowedProfiles: allowed.length > 0 ? allowed : [...DEFAULT_VERIFY_PROFILES] }
+}
+
+/** The signals the spec's <paths> fire, each with the first path that fired it. */
+function firedTierSignals(root: XmlNode, policy: RepoTierPolicy): Array<{ signal: TierSignal; path: string }> {
+  const paths = specPathEntries(root)
+    .map((entry) => normalizeRepoPath(entry.path))
+    .filter((path) => path !== '' && !policy.exclude.some((pattern) => pattern.test(path)))
+  const fired: Array<{ signal: TierSignal; path: string }> = []
+  for (const signal of policy.signals) {
+    const path = paths.find((candidate) => signal.patterns.some((pattern) => pattern.test(candidate)))
+    if (path !== undefined) fired.push({ signal, path })
+  }
+  return fired
+}
+
+/**
+ * tier-floor: the tier is at least the highest floor its <paths> fire. Tier 2 under a
+ * floor-3 signal passes as a warning only when the rationale records "override:"
+ * (the architect's explicit decision); anything else below the floor is an error.
+ * verify-profile: the spec pins one allowed profile, and a fired signal that names a
+ * profile (migration surfaces) fixes it.
+ */
+function lintRepoPolicy(
+  root: XmlNode,
+  verdict: LintVerdict,
+  report: (rule: string, message: string) => void,
+  enforce: boolean,
+  level: string,
+  policy: RepoTierPolicy | undefined,
+): void {
+  const fired = policy === undefined ? [] : firedTierSignals(root, policy)
+
+  if (policy !== undefined && ['1', '2', '3'].includes(level)) {
+    const floor = fired.reduce((max, entry) => Math.max(max, entry.signal.floor), 1)
+    const current = Number(level)
+    if (current < floor) {
+      const reasons = fired
+        .filter((entry) => entry.signal.floor > current)
+        .map((entry) => `${entry.signal.id} (floor ${entry.signal.floor}: ${entry.signal.label}) via ${entry.path}`)
+        .join('; ')
+      const tierEl = childAt(root, 'tier')
+      const rationale = tierEl === undefined ? '' : childText(tierEl, 'rationale')
+      if (floor === 3 && current === 2 && /override:/i.test(rationale)) {
+        verdict.warnings.push({ rule: 'tier-floor-override', message: `tier 2 below floor 3 by recorded override — ${reasons}` })
+      } else {
+        report('tier-floor', `tier ${current} is below the floor ${floor} its paths set — ${reasons}${floor === 3 && current === 2 ? ' (tier 2 needs "override: <reason>" in <tier><rationale>)' : ''}`)
+      }
+    }
+  }
+
+  const profileEl = childAt(root, 'verify-profile')
+  const profile = (profileEl?.text ?? '').trim()
+  if (profileEl === undefined || profile === '') {
+    if (enforce) report('verify-profile', 'spec has no <verify-profile> (the verify-overlay closeout profile vv-plan copies into meta verify_overlay_profile)')
+    return
+  }
+  const allowed = policy?.allowedProfiles ?? DEFAULT_VERIFY_PROFILES
+  if (!allowed.includes(profile)) {
+    verdict.errors.push({ rule: 'verify-profile', message: `<verify-profile> "${profile}" is not one of: ${allowed.join(', ')}` })
+    return
+  }
+  const pinned = fired.find((entry) => entry.signal.profile !== '')
+  if (pinned !== undefined && pinned.signal.profile !== profile) {
+    report('verify-profile', `<verify-profile> is "${profile}" but ${pinned.path} fires ${pinned.signal.id}, which requires "${pinned.signal.profile}"`)
+  }
+}
+
+/**
+ * Pipeline artifacts a plan task may name without the spec declaring them: the package's own
+ * .vvoc files, actor scenarios and evidence (monorepo or product dir), agent progress notes, and
+ * the architecture graph the overlay's graph protocol makes a closeout task update.
+ */
+const PLAN_PATH_EXEMPT_RE = /^\.vvoc\/|^(?:projects\/[^/]+\/)?\.agents\/e2e\/|^\.agents\/progress\/|^docs\/plugin-architecture-graph\.xml$/
+
+/** The source a co-located test pins: a.test.ts → a.ts, __tests__/a.test.ts → a.ts. */
+function testSubject(path: string): string | undefined {
+  const match = /^(.*?)(?:__tests__\/)?([^/]+?)\.(?:test|spec)(\.[cm]?[jt]sx?)$/.exec(path)
+  return match === null ? undefined : `${match[1]}${match[2]}${match[3]}`
+}
+
+/**
+ * plan-paths-subset: every task <file> lies inside the spec <paths> the architect approved —
+ * the same path, a file under a declared directory, a directory holding declared paths, or a
+ * test next to a declared source. Error while the plan is a draft; warning once approved (the
+ * approval already happened, so the finding is history, not a gate).
+ */
+function lintPlanPathsSubset(planRoot: XmlNode, verdict: LintVerdict, specText: string | undefined, status: string): void {
+  const spec = parseSpecText(specText)
+  if (spec === undefined) return
+  const declared = specPathEntries(spec).map((entry) => normalizeRepoPath(entry.path)).filter((path) => path !== '')
+  if (declared.length === 0) return
+  const covered = (path: string): boolean => declared.some((spec) => path === spec || path.startsWith(`${spec}/`) || spec.startsWith(`${path}/`))
+  const outside: string[] = []
+  for (const [task, files] of taskFilesOf(planRoot)) {
+    for (const file of files) {
+      if (PLAN_PATH_EXEMPT_RE.test(file) || covered(file)) continue
+      const subject = testSubject(file)
+      if (subject !== undefined && covered(subject)) continue
+      outside.push(`${task}: ${file}${file.includes('/') ? '' : ' (not a repo-relative path)'}`)
+    }
+  }
+  if (outside.length === 0) return
+  const finding = {
+    rule: 'plan-paths-subset',
+    message: `${outside.length} task file(s) outside the spec <paths>: ${outside.slice(0, 6).join('; ')}${outside.length > 6 ? `; and ${outside.length - 6} more` : ''} — add them to the spec (re-approval) or drop them from the plan; <file> lists only files the task writes`,
+  }
+  if (status === 'draft') verdict.errors.push(finding)
+  else verdict.warnings.push(finding)
+}
+
+/** verify-profile (plan side): plan meta verify_overlay_profile equals the spec's pinned <verify-profile>. */
+function lintPlanVerifyProfile(planRoot: XmlNode, verdict: LintVerdict, specText: string | undefined): void {
+  const spec = parseSpecText(specText)
+  const pinned = (childAt(spec, 'verify-profile')?.text ?? '').trim()
+  if (pinned === '') return
+  const meta = childAt(planRoot, 'meta')
+  const planned = (childAt(meta, 'verify_overlay_profile')?.text ?? '').trim() || 'baseline'
+  if (planned !== pinned) {
+    verdict.errors.push({ rule: 'verify-profile', message: `plan meta verify_overlay_profile is "${planned}" but the spec pins <verify-profile> "${pinned}"; copy it unchanged` })
+  }
+}
+
+/**
+ * Spec schema v2 (unique-tag specs only; legacy specs keep their own completeness rules).
+ *
+ * The tier drives review depth, triage bias and Tier 3 content, so it is persisted, not
+ * inferred. Requirements (REQ-NNN, statement + acceptance) are what the plan is checked
+ * against; without them the plan invents its acceptance criteria. A spec that already
+ * carries <tier> or <requirements>, or is still a draft, is held to these rules as errors.
+ * A pre-v2 spec that was approved or applied before the rules existed is grandfathered:
+ * the same findings are warnings, so in-flight packages are not broken retroactively.
+ */
+function lintSpecSchema(root: XmlNode, verdict: LintVerdict, status: string, tierPolicy?: RepoTierPolicy): void {
+  if (isLegacyGeneration(root)) return
+  const tier = childrenNamed(root, 'tier')[0]
+  const requirements = childrenNamed(root, 'requirements')[0]
+  // A pre-v2 tier name (<tier>formal</tier>) does not opt a spec into v2: only the v2 form
+  // (<tier><level>), <requirements>, or draft status does.
+  const enforce = isV2Tier(tier) || requirements !== undefined || status === 'draft'
+  const report = (rule: string, message: string): void => {
+    if (enforce) verdict.errors.push({ rule, message })
+    else verdict.warnings.push({ rule, message: `${message} (pre-v2 ${status} spec: warning only; new specs must carry it)` })
+  }
+
+  // Tier.
+  const level = specTierLevel(root)
+  if (tier === undefined) {
+    report('spec-tier', 'spec has no <tier> (level 1|2|3 + rationale); downstream skills must not infer it')
+  } else if (!isV2Tier(tier)) {
+    report('spec-tier', `<tier> uses the pre-v2 name form "${(tier.text ?? '').trim()}"; new specs carry <level> 1|2|3 and <rationale>`)
+  } else {
+    if (!['1', '2', '3'].includes(level)) verdict.errors.push({ rule: 'spec-tier', message: `<tier><level> must be 1, 2 or 3, found "${level}"` })
+    if (childText(tier, 'rationale') === '') verdict.errors.push({ rule: 'spec-tier', message: '<tier> has no <rationale>' })
+  }
+
+  // Goal (approved/applied is already covered by the completeness rule above).
+  if (enforce && status === 'draft' && !hasContent(childrenNamed(root, 'goal')[0])) {
+    verdict.errors.push({ rule: 'completeness', message: 'spec has no <goal>' })
+  }
+
+  // Requirements.
+  const entries = requirements?.children ?? []
+  const reqs = entries.filter((child) => REQUIREMENT_RE.test(child.name))
+  if (reqs.length === 0) {
+    report('spec-requirements', 'spec has no <requirements> with at least one REQ-NNN (statement + acceptance)')
+  }
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    if (!REQUIREMENT_RE.test(entry.name)) {
+      const hint = /^R-\d+$/.test(entry.name) ? ' — requirement ids are REQ-NNN; R-NNN is the plan renames entry' : ''
+      verdict.errors.push({ rule: 'spec-requirements', message: `<requirements> child <${entry.name}> is not a REQ-NNN${hint}` })
+      continue
+    }
+    if (seen.has(entry.name)) verdict.errors.push({ rule: 'identity', message: `duplicate requirement identity <${entry.name}>` })
+    seen.add(entry.name)
+    if (childText(entry, 'statement') === '') verdict.errors.push({ rule: 'spec-requirements', message: `<${entry.name}> has no <statement>` })
+    if (!hasContent(childrenNamed(entry, 'acceptance')[0])) {
+      verdict.errors.push({ rule: 'spec-requirements', message: `<${entry.name}> has no <acceptance> (the check that proves it)` })
+    }
+  }
+
+  // Consumer contracts are CON-NNN: the plan's <consumer-coverage> entries are CC-NNN
+  // and point at them, so a CC-NNN contract would collide with the plan entry ids.
+  for (const entry of childrenOf(childAt(childAt(root, 'design'), 'consumer-contracts'))) {
+    if (!CONTRACT_RE.test(entry.name)) {
+      const hint = /^CC-\d+$/.test(entry.name) ? ' — consumer contracts are CON-NNN; CC-NNN is the plan consumer-coverage entry' : ''
+      report('consumer-contract-id', `<consumer-contracts> child <${entry.name}> is not a CON-NNN${hint}`)
+    }
+  }
+
+  // Every implicit premise is resolved: kept by a REQ-NNN or dropped by an NG-<Id>.
+  const nonGoals = new Set(childrenOf(childAt(root, 'non-goals')).map((child) => child.name))
+  for (const premise of childrenOf(childAt(childAt(root, 'impact'), 'implicit-premises')).filter((child) => /^IP-\d+$/.test(child.name))) {
+    if (premise.children.length === 0) {
+      report('implicit-premise-resolution', `<${premise.name}> is unstructured — it needs <premise> and <resolved-by> (a REQ-NNN that keeps it or an NG-<Id> that drops it)`)
+      continue
+    }
+    const resolvedBy = childText(premise, 'resolved-by')
+    if (childText(premise, 'premise') === '') verdict.errors.push({ rule: 'implicit-premise-resolution', message: `<${premise.name}> has no <premise>` })
+    if (resolvedBy === '') {
+      report('implicit-premise-resolution', `<${premise.name}> is unresolved — <resolved-by> must name a REQ-NNN that keeps it or an NG-<Id> that drops it`)
+    } else if (!seen.has(resolvedBy) && !nonGoals.has(resolvedBy)) {
+      verdict.errors.push({ rule: 'implicit-premise-resolution', message: `<${premise.name}> is resolved by ${resolvedBy}, which is neither a requirement nor a non-goal of this spec` })
+    }
+  }
+
+  const paths = specPathEntries(root)
+  // A sketch cannot carry a shared-surface or destructive change.
+  if (level === '1') {
+    const reasons: string[] = []
+    if (childrenNamed(root, 'impact').length > 0) reasons.push('<impact>')
+    if (paths.some((entry) => entry.role === 'delete')) reasons.push('delete paths')
+    if (paths.some((entry) => SHARED_SURFACE_RE.test(entry.path))) reasons.push('shared-surface paths')
+    if (reasons.length > 0) {
+      report('tier-sketch-shared-surface', `tier 1 (sketch) spec carries ${reasons.join(', ')} — raise it to tier 2`)
+    }
+  }
+
+  // Tier 3 sections.
+  if (level === '3') {
+    const invariants = (childrenNamed(root, 'invariants')[0]?.children ?? []).filter((child) => INVARIANT_RE.test(child.name))
+    if (invariants.length === 0) report('tier-formal-sections', 'tier 3 spec has no <invariants> with an INV-NNN')
+    for (const inv of invariants) {
+      if (childText(inv, 'statement') === '' || childText(inv, 'checked-by') === '') {
+        report('tier-formal-sections', `<${inv.name}> needs both <statement> and <checked-by>`)
+      }
+    }
+    if (!hasContent(childrenNamed(root, 'rollback')[0])) report('tier-formal-sections', 'tier 3 spec has no <rollback>')
+    const modes = (childrenNamed(root, 'failure-modes')[0]?.children ?? []).filter((child) => FAILURE_MODE_RE.test(child.name))
+    if (modes.length === 0) report('tier-formal-sections', 'tier 3 spec has no <failure-modes> with an FM-NNN')
+    for (const mode of modes) {
+      const missing = ['failure', 'detection', 'mitigation'].filter((name) => childText(mode, name) === '')
+      if (missing.length > 0) report('tier-formal-sections', `<${mode.name}> has no ${missing.map((name) => `<${name}>`).join(', ')}`)
+    }
+    if (paths.some((entry) => MIGRATION_SURFACE_RE.test(entry.path)) && !hasContent(childrenNamed(root, 'migration')[0])) {
+      report('tier-formal-sections', 'tier 3 spec changes migrations/schemas but has no <migration>')
+    }
+  }
+
+  lintActorProof(root, verdict, report, reqs)
+  lintRepoPolicy(root, verdict, report, enforce, level, tierPolicy)
+}
+
+/**
+ * census-input-mismatch: the impact census must be the FINAL census, run on exactly the
+ * spec's delete surface. <deleted-paths> equals the <paths> entries with role delete,
+ * except paths inside a product submodule (the census cannot resolve them; the host
+ * supplies the gitlink paths). Without host data a missing path is only a warning,
+ * because the lint cannot tell whether it sits inside a submodule.
+ */
+function lintCensusInputs(root: XmlNode, verdict: LintVerdict, census: CensusLintData | undefined): void {
+  const impact = childrenNamed(root, 'impact')[0]
+  const censusEl = impact === undefined ? undefined : childrenNamed(impact, 'census')[0]
+  if (censusEl === undefined) return
+  const declared = new Set(childText(censusEl, 'deleted-paths').split(',').map(normalizeRepoPath).filter((value) => value !== ''))
+  const deletes = new Set(specPathEntries(root).filter((entry) => entry.role === 'delete').map((entry) => normalizeRepoPath(entry.path)))
+  const submodules = (census?.submodulePaths ?? []).map(normalizeRepoPath)
+  const inSubmodule = (value: string): boolean => submodules.some((gitlink) => value === gitlink || value.startsWith(`${gitlink}/`))
+
+  for (const value of declared) {
+    if (!deletes.has(value)) {
+      verdict.errors.push({ rule: 'census-input-mismatch', message: `census <deleted-paths> has ${value}, which <paths> does not delete — re-run the final census on the spec's delete surface` })
+    }
+  }
+  for (const value of deletes) {
+    if (declared.has(value) || inSubmodule(value)) continue
+    const message = `<paths> deletes ${value}, but the census did not include it in <deleted-paths> — re-run the final census on the spec's delete surface`
+    if (census?.submodulePaths !== undefined) verdict.errors.push({ rule: 'census-input-mismatch', message })
+    else verdict.warnings.push({ rule: 'census-input-mismatch', message: `${message} (no host submodule data; error unless the path is inside a submodule)` })
+  }
+}
+
+/**
+ * requirement-coverage (PLAN lint): every spec REQ-NNN has a <requirement-coverage> entry
+ * that names existing covering tasks (dep-T-NNN) with acceptance criteria, or a program
+ * deferral. Fires only when the sibling spec carries REQ-NNN, so pre-v2 packages are not
+ * affected.
+ */
+function lintRequirementCoverage(planRoot: XmlNode, verdict: LintVerdict, specText: string | undefined): void {
+  if (specText === undefined) return
+  let spec: XmlNode
+  try {
+    spec = parseXmlLite(specText)
+  } catch {
+    return
+  }
+  const specReqs = (childrenNamed(spec, 'requirements')[0]?.children ?? []).map((child) => child.name).filter((name) => REQUIREMENT_RE.test(name))
+  if (specReqs.length === 0) return
+
+  const tasks = new Map(collect(planRoot, /^T-\d{3}$/).map((task) => [task.name, task] as const))
+  const coverage = childrenNamed(planRoot, 'requirement-coverage')[0]
+  const entries = new Map((coverage?.children ?? []).map((entry) => [entry.name, entry] as const))
+  const known = new Set(specReqs)
+
+  for (const name of entries.keys()) {
+    if (!known.has(name)) verdict.errors.push({ rule: 'requirement-coverage', message: `<requirement-coverage> entry <${name}> is not a requirement of the spec` })
+  }
+  for (const req of specReqs) {
+    const entry = entries.get(req)
+    if (entry === undefined) {
+      verdict.errors.push({ rule: 'requirement-coverage', message: `spec requirement ${req} has no <requirement-coverage> entry (covering tasks or a program deferral)` })
+      continue
+    }
+    const deferred = childrenNamed(entry, 'deferral-target').some((target) => target.children.some((ref) => /^dep-P-/.test(ref.name)))
+    const refs = (childrenNamed(entry, 'covered-by')[0]?.children ?? []).filter((ref) => /^dep-T-\d{3}$/.test(ref.name)).map((ref) => ref.name.slice('dep-'.length))
+    if (refs.length === 0 && !deferred) {
+      verdict.errors.push({ rule: 'requirement-coverage', message: `${req} names no covering task (dep-T-NNN) and no program deferral (dep-P-*)` })
+    }
+    for (const taskName of refs) {
+      const task = tasks.get(taskName)
+      if (task === undefined) {
+        verdict.errors.push({ rule: 'requirement-coverage', message: `${req} is covered by ${taskName}, which the plan does not have` })
+        continue
+      }
+      const acceptance = childrenNamed(task, 'acceptance')[0]
+      const criteria = (acceptance?.children ?? []).filter((child) => /^AC-\d{3}$/.test(child.name) || child.name === 'criterion')
+      if (criteria.length === 0) verdict.errors.push({ rule: 'requirement-coverage', message: `${req} is covered by ${taskName}, which has no acceptance criteria (AC-NNN)` })
+    }
+  }
+}
+
+/** Parse sibling spec text for plan-side rules; undefined when absent or unparsable. */
+function parseSpecText(specText: string | undefined): XmlNode | undefined {
+  if (specText === undefined) return undefined
+  try {
+    return parseXmlLite(specText)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * consumer-contract-coverage (PLAN lint): every spec <design> consumer contract CON-NNN is
+ * named by some plan <consumer-coverage> entry's <contract>; a <contract> naming a contract
+ * the spec lacks is an error. Silent for specs without CON-NNN (pre-v2 packages).
+ */
+function lintConsumerContractCoverage(planRoot: XmlNode, verdict: LintVerdict, specText: string | undefined): void {
+  const spec = parseSpecText(specText)
+  const design = spec === undefined ? undefined : childrenNamed(spec, 'design')[0]
+  const contracts = childrenOf(childAt(design, 'consumer-contracts'))
+    .map((child) => child.name)
+    .filter((name) => CONTRACT_RE.test(name))
+  if (contracts.length === 0) return
+  const known = new Set(contracts)
+  const named = new Set<string>()
+  for (const entry of (childrenNamed(planRoot, 'consumer-coverage')[0]?.children ?? []).filter((child) => /^CC-/.test(child.name))) {
+    for (const contract of childrenNamed(entry, 'contract')) {
+      const value = (contract.text ?? '').trim()
+      if (value === '') continue
+      if (!known.has(value)) verdict.errors.push({ rule: 'consumer-contract-coverage', message: `<${entry.name}> names contract ${value}, which the spec <design> does not have` })
+      named.add(value)
+    }
+  }
+  for (const contract of contracts) {
+    if (!named.has(contract)) {
+      verdict.errors.push({ rule: 'consumer-contract-coverage', message: `spec consumer contract ${contract} is not named by any plan <consumer-coverage> entry (<contract>${contract}</contract>)` })
+    }
+  }
+}
+
+/**
+ * requirement-attainment (PLAN lint, receipt time): every task that covers a spec
+ * REQ-NNN (non-deferred) has at least one exit-0 receipt with its task_id. This is the
+ * mechanical half of requirement attainment; whether that receipt actually proves the
+ * requirement's acceptance is judged in the vv-review goal-attainment ledger.
+ */
+function lintRequirementAttainment(planRoot: XmlNode, verdict: LintVerdict, specText: string | undefined, receipts: ReceiptLike[]): void {
+  const spec = parseSpecText(specText)
+  if (spec === undefined) return
+  const reqs = (childrenNamed(spec, 'requirements')[0]?.children ?? []).map((child) => child.name).filter((name) => REQUIREMENT_RE.test(name))
+  if (reqs.length === 0) return
+  const coverage = childrenNamed(planRoot, 'requirement-coverage')[0]
+  for (const req of reqs) {
+    const entry = coverage === undefined ? undefined : childrenNamed(coverage, req)[0]
+    if (entry === undefined) continue // requirement-coverage reports the missing entry
+    const refs = (childrenNamed(entry, 'covered-by')[0]?.children ?? []).filter((ref) => /^dep-T-\d{3}$/.test(ref.name)).map((ref) => ref.name.slice('dep-'.length))
+    for (const taskName of refs) {
+      const own = receipts.filter((receipt) => receipt.task_id === taskName)
+      if (own.length === 0) {
+        verdict.errors.push({ rule: 'requirement-attainment', message: `${req}: covering task ${taskName} has no receipts.jsonl line — the requirement is unproven` })
+      } else if (!own.some((receipt) => receipt.exit_code === 0)) {
+        verdict.errors.push({ rule: 'requirement-attainment', message: `${req}: covering task ${taskName} has no exit_code 0 receipt — the requirement is unproven` })
+      }
+    }
+  }
+}
+
+// ── Actor proof (E2E-first definition of done) ────────────────────────────────
+
+/** Requirement proof kinds, in order of preference. */
+const PROOF_KINDS = new Set(['e2e', 'probe', 'command'])
+const ACTOR_RE = /^ACT-[A-Z][A-Z0-9-]*$/
+/** Runtime source a user or caller can exercise: src/ code and SFCs, not tests or declarations. */
+const RUNTIME_SOURCE_RE = /(?:^|\/)src\/.*\.(?:[cm]?[jt]sx?|vue)$/
+const TEST_SOURCE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/|\.d\.ts$/
+
+/** The proof kind a spec requirement declares ('' when absent). */
+function requirementProof(req: XmlNode): string {
+  return childText(req, 'proof').toLowerCase()
+}
+
+/**
+ * requirement-proof: every REQ declares e2e | probe | command; e2e and probe name their
+ * actors (dep-ACT-<Id> in <observed-by>, each declared in <actors>); command carries a
+ * <no-actor-because>. e2e-primary: a change to runtime source is proven by at least one
+ * actor (e2e or probe) — a runtime change proven only by commands is the "green unit
+ * suite" failure mode, where agent-written tests pass by construction.
+ */
+function lintActorProof(root: XmlNode, verdict: LintVerdict, report: (rule: string, message: string) => void, reqs: XmlNode[]): void {
+  if (reqs.length === 0) return
+  const actors = new Set(childrenOf(childAt(root, 'actors')).map((child) => child.name).filter((name) => ACTOR_RE.test(name)))
+  for (const name of childrenOf(childAt(root, 'actors')).map((child) => child.name)) {
+    if (!ACTOR_RE.test(name)) verdict.errors.push({ rule: 'requirement-proof', message: `<actors> child <${name}> is not an ACT-<Id>` })
+  }
+  let actorProven = 0
+  for (const req of reqs) {
+    const proof = requirementProof(req)
+    if (proof === '') {
+      report('requirement-proof', `<${req.name}> has no <proof> (e2e | probe | command)`)
+      continue
+    }
+    if (!PROOF_KINDS.has(proof)) {
+      verdict.errors.push({ rule: 'requirement-proof', message: `<${req.name}> <proof> "${proof}" is not e2e, probe or command` })
+      continue
+    }
+    if (proof === 'command') {
+      if (childText(req, 'no-actor-because') === '') {
+        report('requirement-proof', `<${req.name}> is proven by a command but has no <no-actor-because> — if an actor can observe it, its proof is e2e or probe`)
+      }
+      continue
+    }
+    actorProven += 1
+    const refs = childrenOf(childAt(req, 'observed-by')).map((ref) => ref.name).filter((name) => name.startsWith('dep-'))
+    if (refs.length === 0) {
+      report('requirement-proof', `<${req.name}> (proof ${proof}) names no actor in <observed-by> (dep-ACT-<Id>)`)
+    }
+    for (const ref of refs) {
+      const actor = ref.slice('dep-'.length)
+      if (!actors.has(actor)) verdict.errors.push({ rule: 'requirement-proof', message: `<${req.name}> is observed by ${actor}, which <actors> does not declare` })
+    }
+  }
+  const runtime = specPathEntries(root)
+    .map((entry) => normalizeRepoPath(entry.path))
+    .filter((path) => RUNTIME_SOURCE_RE.test(path) && !TEST_SOURCE_RE.test(path))
+  if (runtime.length > 0 && actorProven === 0 && reqs.every((req) => requirementProof(req) !== '')) {
+    report('e2e-primary', `the change edits runtime source (${runtime[0]}${runtime.length > 1 ? ` and ${runtime.length - 1} more` : ''}) but no requirement is proven by an actor (e2e | probe); tests written by the implementer are not acceptance of user-observable behavior`)
+  }
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/
+const AMENDMENT_FIELDS = ['trigger', 'reason', 'changes', 'spec-before', 'affects', 're-review'] as const
+
+/**
+ * amendment-record: every AMD-NNN of <amendments> carries the fields the amendment mode records,
+ * and spec-before is a sha256. amendment-unrecorded: every approved spec digest a re-approval
+ * replaced (host: approvals.json `superseded`) is explained by an AMD-NNN spec-before.
+ */
+function lintAmendments(root: XmlNode, verdict: LintVerdict, status: string, superseded: string[] | undefined): void {
+  const section = childAt(root, 'amendments')
+  const records = childrenOf(section)
+  for (const child of records) {
+    if (!/^AMD-\d{3}$/.test(child.name)) {
+      verdict.errors.push({ rule: 'amendment-record', message: `<amendments> holds <${child.name}>; entries are AMD-NNN` })
+      continue
+    }
+    const missing = AMENDMENT_FIELDS.filter((field) => childText(child, field) === '' && !hasContent(childAt(child, field)))
+    if (missing.length > 0) {
+      verdict.errors.push({ rule: 'amendment-record', message: `<${child.name}> is missing ${missing.map((field) => `<${field}>`).join(', ')}` })
+    }
+    const before = childText(child, 'spec-before').toLowerCase().replace(/^sha256:/, '')
+    if (before !== '' && !SHA256_RE.test(before)) {
+      verdict.errors.push({ rule: 'amendment-record', message: `<${child.name}> spec-before must be the replaced spec.xml sha256 (64 hex), found "${before.slice(0, 20)}"` })
+    }
+  }
+  if (superseded === undefined || superseded.length === 0) return
+  const recorded = new Set(records.map((record) => childText(record, 'spec-before').toLowerCase().replace(/^sha256:/, '')))
+  for (const digest of superseded) {
+    const normalized = digest.trim().toLowerCase()
+    if (recorded.has(normalized)) continue
+    const finding = { rule: 'amendment-unrecorded', message: `approved spec ${normalized.slice(0, 12)} was replaced by a later approval, but no <amendments> AMD-NNN names it as spec-before — record the amendment (vv-spec references/amendment.md)` }
+    if (status === 'applied') verdict.warnings.push(finding)
+    else verdict.errors.push(finding)
+  }
+}
+
+/** Lesson slugs referenced by an artifact's <lessons> (dep-<slug> children). */
+function lessonRefsOf(root: XmlNode): string[] {
+  return childrenOf(childAt(root, 'lessons')).filter((child) => child.name.startsWith('dep-')).map((child) => child.name.slice('dep-'.length))
+}
+
+/**
+ * lesson-ref: every <lessons> child is dep-<slug> and resolves to an index entry whose file exists.
+ * lesson-unreferenced: a path-bound lesson whose applies-to-paths match the artifact's paths is
+ * referenced. Returns the referenced slugs.
+ */
+function lintLessonRefs(root: XmlNode, verdict: LintVerdict, status: string, index: LessonIndexEntry[], paths: string[]): string[] {
+  const byslug = new Map(index.map((entry) => [entry.slug, entry] as const))
+  const report = (message: string): void => {
+    if (status === 'draft') verdict.errors.push({ rule: 'lesson-ref', message })
+    else verdict.warnings.push({ rule: 'lesson-ref', message })
+  }
+  for (const child of childrenOf(childAt(root, 'lessons'))) {
+    if (!/^dep-[a-z0-9][a-z0-9-]*$/.test(child.name)) report(`<lessons> holds <${child.name}>; entries are dep-<lesson-slug> refs`)
+  }
+  const refs = lessonRefsOf(root)
+  for (const slug of refs) {
+    const entry = byslug.get(slug)
+    if (entry === undefined) report(`lesson ${slug} is not in .vvoc/lessons/index.xml`)
+    else if (entry.exists === false) report(`lesson ${slug} is indexed but its file ${entry.path} is missing`)
+  }
+  const unreferenced: string[] = []
+  for (const entry of index) {
+    if (entry.appliesToPaths.length === 0 || refs.includes(entry.slug)) continue
+    const patterns = entry.appliesToPaths.map(globToRegExp)
+    const hit = paths.find((path) => patterns.some((pattern) => pattern.test(path)))
+    if (hit !== undefined) unreferenced.push(`${entry.slug} (${hit})`)
+  }
+  if (unreferenced.length > 0) {
+    verdict.warnings.push({ rule: 'lesson-unreferenced', message: `path-bound lesson(s) apply but are not in <lessons>: ${unreferenced.join(', ')} — read them and add the refs` })
+  }
+  return refs
+}
+
+/** Parse .vvoc/lessons/index.xml into entries (empty for an unparsable index). */
+export function parseLessonIndex(text: string): LessonIndexEntry[] {
+  let root: XmlNode
+  try {
+    root = parseXmlLite(text)
+  } catch {
+    return []
+  }
+  return childrenNamed(root, 'entry').map((entry) => ({
+    slug: childText(entry, 'slug'),
+    path: childText(entry, 'path'),
+    appliesToPaths: childText(entry, 'applies-to-paths').split(/\s+/).map((glob) => glob.trim()).filter((glob) => glob !== ''),
+  })).filter((entry) => entry.slug !== '')
+}
+
+/** Program package statuses consistent with each spec status. */
+const PROGRAM_STATUS_FOR: Readonly<Record<string, readonly string[]>> = {
+  draft: ['spec-draft'],
+  approved: ['spec-approved', 'executing'],
+  applied: ['applied'],
+}
+
+/**
+ * program-link: <program> and <package-id> come together and resolve to a package node that points
+ * back at this spec. program-status-drift: the node status follows the spec lifecycle.
+ * program-sequence: the packages this one depends on are applied before it executes.
+ */
+function lintProgramLink(root: XmlNode, verdict: LintVerdict, status: string, link: ProgramLinkData | undefined): void {
+  const program = childText(root, 'program')
+  const packageId = childText(root, 'package-id')
+  if (program === '' && packageId === '') return
+  if (program === '' || packageId === '') {
+    verdict.errors.push({ rule: 'program-link', message: `a program package spec needs both <program> (program.xml path) and <package-id> (P-<Id>); found only <${program === '' ? 'package-id' : 'program'}>` })
+    return
+  }
+  if (!/^P-[A-Za-z0-9-]+$/.test(packageId)) {
+    verdict.errors.push({ rule: 'program-link', message: `<package-id> must be a program node id P-<Id>, found "${packageId}"` })
+    return
+  }
+  if (link === undefined) return
+  if (!link.found) {
+    verdict.errors.push({ rule: 'program-link', message: `<program> ${program} cannot be read or parsed` })
+    return
+  }
+  const node = link.node
+  if (node === undefined) {
+    verdict.errors.push({ rule: 'program-link', message: `${program} has no package node <${packageId}>` })
+    return
+  }
+  if (node.specPathMatches === false) {
+    const finding = { rule: 'program-link', message: `program node ${packageId} <spec> names another spec — point it at this package` }
+    if (status === 'applied') verdict.warnings.push(finding)
+    else verdict.errors.push(finding)
+  }
+  const expected = PROGRAM_STATUS_FOR[status]
+  if (expected !== undefined && !expected.includes(node.status)) {
+    verdict.warnings.push({ rule: 'program-status-drift', message: `spec is ${status} but program node ${packageId} is "${node.status || 'empty'}" (expected ${expected.join(' or ')})` })
+  }
+  if (status !== 'applied') {
+    const pending = node.depends.filter((dep) => dep.status !== 'applied' && dep.status !== 'resolved-deferred')
+    if (pending.length > 0) {
+      verdict.warnings.push({ rule: 'program-sequence', message: `${packageId} depends on ${pending.map((dep) => `${dep.id} (${dep.status || 'no status'})`).join(', ')}, not applied yet — sequence them or explain in the approval card` })
+    }
+  }
+}
+
+/** Spec requirements whose proof is e2e or probe, with that proof kind. */
+function actorProvenRequirements(spec: XmlNode): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const req of childrenOf(childAt(spec, 'requirements')).filter((child) => REQUIREMENT_RE.test(child.name))) {
+    const proof = requirementProof(req)
+    if (proof === 'e2e' || proof === 'probe') out.set(req.name, proof)
+  }
+  return out
+}
+
+/** Covering task names of one requirement-coverage entry (deferred entries yield none). */
+function coveringTasks(planRoot: XmlNode, req: string): string[] {
+  const entry = childAt(childAt(planRoot, 'requirement-coverage'), req)
+  return childrenOf(childAt(entry, 'covered-by')).filter((ref) => /^dep-T-\d{3}$/.test(ref.name)).map((ref) => ref.name.slice('dep-'.length))
+}
+
+/** e2e-scenario-coverage: every e2e/probe requirement has a covering task whose verification names a scenario. */
+function lintE2eScenarioCoverage(planRoot: XmlNode, verdict: LintVerdict, specText: string | undefined): void {
+  const spec = parseSpecText(specText)
+  if (spec === undefined) return
+  const tasks = new Map(collect(planRoot, /^T-\d{3}$/).map((task) => [task.name, task] as const))
+  for (const [req, proof] of actorProvenRequirements(spec)) {
+    const covering = coveringTasks(planRoot, req)
+    if (covering.length === 0) continue // requirement-coverage reports a missing entry; a deferral needs no scenario here
+    const scenario = covering.some((name) => {
+      const task = tasks.get(name)
+      return task !== undefined && childText(childAt(task, 'verification') ?? task, 'scenario') !== ''
+    })
+    if (!scenario) {
+      verdict.errors.push({ rule: 'e2e-scenario-coverage', message: `${req} (proof ${proof}) is covered by ${covering.join(', ')}, but none names a <verification><scenario> — an actor scenario, not a unit test, proves it` })
+    }
+  }
+}
+
+/**
+ * requirement-e2e-evidence: an e2e/probe requirement is attained only by a passing actor-run
+ * receipt of a covering task. actor-run-stale: with host freshness data, that receipt must also
+ * have run at or after the last commit touching every covering task's files.
+ */
+function lintRequirementE2eEvidence(
+  planRoot: XmlNode,
+  verdict: LintVerdict,
+  specText: string | undefined,
+  receipts: ReceiptLike[],
+  freshness: ActorRunFreshness[] | undefined,
+): void {
+  const spec = parseSpecText(specText)
+  if (spec === undefined) return
+  const byTask = new Map((freshness ?? []).map((entry) => [entry.task_id, entry] as const))
+  for (const [req, proof] of actorProvenRequirements(spec)) {
+    const covering = coveringTasks(planRoot, req)
+    if (covering.length === 0) continue
+    const kinds = proof === 'e2e' ? ['e2e'] : ['e2e', 'probe']
+    const passed = receipts.filter((receipt) => receipt.task_id !== undefined && covering.includes(receipt.task_id)
+      && kinds.includes((receipt.kind ?? '').toLowerCase()) && receipt.exit_code === 0)
+    if (passed.length === 0) {
+      verdict.errors.push({ rule: 'requirement-e2e-evidence', message: `${req} (proof ${proof}) has no passing ${kinds.join('/')} receipt from its covering tasks (${covering.join(', ')}); a unit or command receipt does not prove it` })
+      continue
+    }
+    if (freshness === undefined) continue
+    const constraints = covering.map((task) => byTask.get(task)).filter((entry): entry is ActorRunFreshness => entry?.last_change_oid !== undefined)
+    const fresh = passed.some((receipt) => {
+      const head = receipt.head_oid?.trim() ?? ''
+      return head !== '' && constraints.every((entry) => entry.fresh_heads.includes(head))
+    })
+    if (!fresh) {
+      const latest = constraints.map((entry) => `${entry.task_id}@${(entry.last_change_oid ?? '').slice(0, 12)}`).join(', ')
+      verdict.errors.push({ rule: 'actor-run-stale', message: `${req} (proof ${proof}): every passing ${kinds.join('/')} receipt ran before the last code change of its covering tasks (${latest}) or has no head_oid — re-run the scenario after the final commit` })
+    }
+  }
+}
+
+/** Every <verification><scenario> path the plan names, normalized and deduplicated. */
+function scenarioPathsOf(planRoot: XmlNode): string[] {
+  const out = new Set<string>()
+  for (const verification of collect(planRoot, /^verification$/)) {
+    for (const scenario of childrenNamed(verification, 'scenario')) {
+      const path = normalizeRepoPath(scenario.text ?? '')
+      if (path !== '') out.add(path)
+    }
+  }
+  return [...out]
+}
+
+/** Host helper: the scenario paths a plan names (empty for an unparsable plan). */
+export function planScenarioPaths(planText: string): string[] {
+  try {
+    return scenarioPathsOf(parseXmlLite(planText))
+  } catch {
+    return []
+  }
+}
+
+/** Each task's <file> paths (separated by whitespace, commas or semicolons). */
+function taskFilesOf(planRoot: XmlNode): Map<string, string[]> {
+  const out = new Map<string, string[]>()
+  for (const task of collect(planRoot, /^T-\d{3}$/)) {
+    const files = childrenNamed(task, 'file')
+      .flatMap((file) => (file.text ?? '').split(/[\s,;]+/))
+      .map(normalizeRepoPath)
+      .filter((path) => path !== '')
+    out.set(task.name, [...new Set(files)])
+  }
+  return out
+}
+
+/** Host helper: each task's <file> paths (empty for an unparsable plan). */
+export function planTaskFiles(planText: string): Map<string, string[]> {
+  try {
+    return taskFilesOf(parseXmlLite(planText))
+  } catch {
+    return new Map()
+  }
+}
+
+/**
+ * scenario-stale-approval / scenario-unpinned: while the plan is approved, every scenario it
+ * names must match the digest spec_guard_approve pinned with the plan. A plan approved before
+ * scenario pinning existed (no scenario pin at all) only warns.
+ */
+function lintScenarioPins(planRoot: XmlNode, verdict: LintVerdict, options: PlanLintOptions): void {
+  if (options.scenarioPins === undefined) return
+  const paths = scenarioPathsOf(planRoot)
+  if (paths.length === 0) return
+  const pins = new Map(options.scenarioPins.map((pin) => [normalizeRepoPath(pin.path), pin] as const))
+  const pinningActive = options.scenarioPins.some((pin) => (pin.approvedSha256 ?? '') !== '')
+  for (const path of paths) {
+    const pin = pins.get(path)
+    const approved = pin?.approvedSha256?.trim().toLowerCase() ?? ''
+    if (approved === '') {
+      const finding = { rule: 'scenario-unpinned', message: `scenario ${path} has no approval digest — spec_guard_approve on plan.xml pins it with the plan` }
+      if (pinningActive) verdict.errors.push(finding)
+      else verdict.warnings.push(finding)
+      continue
+    }
+    const current = pin?.currentSha256?.trim().toLowerCase() ?? ''
+    if (current === '') {
+      verdict.errors.push({ rule: 'scenario-stale-approval', message: `scenario ${path} was approved (${approved.slice(0, 12)}) but is missing now — restore it or get the architect's approval and re-run spec_guard_approve` })
+    } else if (current !== approved) {
+      verdict.errors.push({ rule: 'scenario-stale-approval', message: `scenario ${path} changed after approval (recorded ${approved.slice(0, 12)}, current ${current.slice(0, 12)}) — fix the code, not the scenario; a scenario change needs the architect's approval and a re-run of spec_guard_approve` })
+    }
+  }
 }
 
 // ── P1 cross-scope rules (generation-neutral; host-supplied census) ──────────
@@ -890,7 +1887,23 @@ const INVARIANT_DISCHARGED = new Set(['verified', 'waived'])
  * discharged (verified/waived) blocks plan-close. A behavioral GRACE invariant surfaced as
  * at-risk becomes a tracked obligation; it cannot be silently ignored. Pure text check.
  */
-export function lintInvariantVerification(text: string, _options: SpecLintOptions = {}): LintVerdict {
+/** Cap on blocking pending obligations; the rest are reported without stopping the close. */
+export const DEFAULT_MAX_BLOCKING_OBLIGATIONS = 5
+
+/**
+ * unverified-invariant with a BLOCKING BUDGET.
+ *
+ * The first version made every pending obligation a hard error. That is correct per-item and
+ * wrong in aggregate: one change to a shared symbol surfaced 33 behavioral invariants in the
+ * real corpus, and 3675 behavioral invariants exist repo-wide. A gate that stops work on all
+ * of them gets bypassed, so the budget keeps the signal (a handful of genuinely load-bearing
+ * obligations must be discharged) while the remainder are listed as warnings with their ids —
+ * visible, not silently dropped. `maxBlocking` is host-configurable; 0 disables blocking.
+ */
+export function lintInvariantVerification(
+  text: string,
+  options: SpecLintOptions & { maxBlocking?: number } = {},
+): LintVerdict {
   const verdict: LintVerdict = { errors: [], warnings: [] }
   let root: XmlNode
   try {
@@ -899,11 +1912,31 @@ export function lintInvariantVerification(text: string, _options: SpecLintOption
     return malformed(verdict, error)
   }
   if (root.name !== 'invariant-verification') verdict.errors.push({ rule: 'root', message: `root element must be <invariant-verification>, found <${root.name}>` })
+  const maxBlocking = options.maxBlocking ?? DEFAULT_MAX_BLOCKING_OBLIGATIONS
+  const pending: string[] = []
+  const pendingDetail: string[] = []
   for (const entry of root.children.filter((child) => /^IV-/.test(child.name))) {
     const status = (childrenNamed(entry, 'status')[0]?.text ?? '').trim()
-    if (!INVARIANT_DISCHARGED.has(status)) {
-      verdict.errors.push({ rule: 'unverified-invariant', message: `${entry.name} status "${status || 'missing'}" is not discharged (verified/waived); the behavioral invariant needs an executable test or an explicit waiver` })
+    if (INVARIANT_DISCHARGED.has(status)) continue
+    const invariant = (childrenNamed(entry, 'invariant')[0]?.text ?? '').trim()
+    pending.push(entry.name)
+    pendingDetail.push(`${entry.name} (${invariant.slice(0, 80)})`)
+  }
+  for (const [index, id] of pending.entries()) {
+    if (index < maxBlocking) {
+      verdict.errors.push({ rule: 'unverified-invariant', message: `${id} is not discharged (verified/waived); the behavioral invariant needs an executable test or an explicit waiver` })
+    } else {
+      verdict.warnings.push({ rule: 'unverified-invariant-budget', message: `${id} is pending beyond the blocking budget of ${maxBlocking}; tracked but not blocking plan-close` })
     }
+  }
+  if (pending.length > maxBlocking) {
+    verdict.warnings.push({
+      rule: 'invariant-budget-exceeded',
+      message: `${pending.length} pending obligations exceed the blocking budget (${maxBlocking}); ${pending.length - maxBlocking} are tracked without blocking. Discharge the load-bearing ones or split the change.`,
+    })
+  }
+  if (pending.length > 0 && maxBlocking === 0) {
+    verdict.warnings.push({ rule: 'unverified-invariant-advisory', message: `${pending.length} pending obligations are advisory only (maxBlocking=0): ${pending.slice(0, 10).join(', ')}` })
   }
   return verdict
 }
