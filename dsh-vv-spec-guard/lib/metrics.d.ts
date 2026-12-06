@@ -19,6 +19,8 @@ export interface PackageMetricsInput {
     grantsText?: string;
     /** reviews/amendment-* directories found by the host. */
     amendmentDirs: number;
+    /** Escaped regressions found after delivery: scenarios and specs naming this package in <regression-of>. */
+    regressions?: number;
 }
 export declare const RECEIPT_CATEGORIES: readonly ["e2e", "probe", "test", "typecheck", "lint", "build", "overlay", "other"];
 export type ReceiptCategory = (typeof RECEIPT_CATEGORIES)[number];
@@ -55,6 +57,8 @@ export interface PackageMetrics {
     decomposition: string;
     /** First to last receipt, in hours. */
     executionHours?: number;
+    /** Escaped regressions found after delivery (the quality outcome the other signals predict). */
+    regressions: number;
 }
 /** Where a receipt was caught: its kind for actor runs, else its command shape. */
 export declare function receiptCategory(receipt: ReceiptLike): ReceiptCategory;
@@ -72,6 +76,8 @@ export interface MetricsSummary {
     grants: number;
     amendGrants: number;
     amendments: number;
+    regressions: number;
+    packagesWithRegressions: number;
     byTier: Array<{
         tier: string;
         packages: number;
@@ -90,4 +96,11 @@ export interface MetricsSummary {
 }
 export declare function summarizeMetrics(all: PackageMetrics[]): MetricsSummary;
 /** Plain-text report: the aggregate first, then one line per package with any execution signal. */
-export declare function renderMetrics(all: PackageMetrics[], summary: MetricsSummary): string;
+/** Coverage of the e2e scenario index (overlay <vv-quality-gates> scenario dirs). */
+export interface ScenarioIndexStats {
+    total: number;
+    guarded: number;
+    critical: number;
+    regressionScenarios: number;
+}
+export declare function renderMetrics(all: PackageMetrics[], summary: MetricsSummary, scenarios?: ScenarioIndexStats): string;

@@ -9,11 +9,35 @@
   - **§L**: для applied-плана (или при `checkReceipts: true`) требует по receipts-записи с `exit_code: 0` на каждую verification-команду — error `receipt-missing` / `receipt-failed`.
 - **§N risk-классификатор** (`classifyPlanRisk`, `lib/lint.js`): по сырому тексту plan.xml выдаёт `standard | mandatory` + причины; хост печатает строку `risk: standard` или `risk: mandatory (<category>: <evidence>)` после вердикта plan.xml.
 - **Тул `spec_guard_lint`** для модели: путь к `spec.xml`/`plan.xml` или к пакету `.vvoc/specs/YYYY-MM-DD-<slug>/` — вердикт (для plan.xml подхватывается sibling spec.xml, sidecar-файлы пакета читаются хостом). Путь можно давать абсолютным или относительным: относительный разрешается от текущего рабочего каталога сессии (`fs.resolve(path, { cwd })`).
-- **Тул `spec_guard_approve`** (§K): хост сам считает SHA-256 сырых байтов approved-артефакта и пишет запись в `<package>/approvals.json`. Принимает файл или директорию пакета (тогда одобряются оба существующих артефакта). При одобрении plan.xml пинит digest каждого `<verification><scenario>` (`scenario:<path>`; отсутствующий файл сценария — отказ). Переодобрение изменённой spec.xml требует `<amendments><AMD-NNN>` с `<spec-before>` = прежний digest (иначе отказ), прежняя запись уходит в `superseded`.
+- **Тул `spec_guard_approve`** (§K): хост сам считает SHA-256 сырых байтов approved-артефакта и пишет запись в `<package>/approvals.json`. Принимает файл или директорию пакета (тогда одобряются оба существующих артефакта). При одобрении plan.xml пинит digest каждого `<verification><scenario>` (`scenario:<path>`; отсутствующий файл сценария — отказ). Переодобрение изменённой spec.xml требует `<amendments><AMD-NNN>` с `<spec-before>` = прежний digest (иначе отказ), прежняя запись уходит в `superseded`. **Lint-гейт:** digest не записывается поверх ошибок `spec_guard_lint` (кроме правил самой записи одобрения: `stale-approval`, `scenario-stale-approval`, `scenario-unpinned`, `amendment-unrecorded`) — отказ перечисляет ошибки. Первое одобрение артефакта (в approvals.json ещё нет записи) проверяется как новый пакет при любой дате: старый формат и гейты регрессий — ошибки; освобождение по дате действует только для переодобрения уже одобренных пакетов. Отключается `approveRequiresCleanLint: false`.
 - **Тул `spec_guard_state`**: read-only состояние vv-пайплайна блоком `<vv_state>` для vv-handoff и Phase 0 vv-spec — статусы spec/plan и актуальность digest, tier, профиль, узел программы, число поправок, прогресс задач по receipts (статус задач в plan.xml закреплён digest-ом и прогресс не несёт), текущая волна, падающие задачи, открытые addenda, непройденные сценарии. Без `path` — все незавершённые пакеты `.vvoc/specs/` (без archive).
 - **Тул `spec_guard_metrics`**: read-only метрики по пакетам `.vvoc/specs/` и `archive/` — красные receipts по месту поимки (e2e, probe, test, typecheck, lint, build, overlay, other), actor-прогоны, impact-addenda по authority, строки GRANT / AMEND-GRANT, поправки спеки, длительность исполнения (от первого до последнего receipt), и сводки по tier и по census fan-out (`consumer-scopes`) — данные для калибровки `crossScopeFanoutThreshold` вместо догадки. Красный receipt — не обязательно дефект (окружение, опечатка в команде), поэтому счёт ведётся «где поймано», а не «сколько багов». `scope: all | live | archive`, `path` — один пакет, `format: summary | jsonl`.
 - **Тул `spec_guard_evidence`** (§M): побайтовая проверка evidence anchor (`path`, `start_line`, `end_line`, `excerpt`) с вердиктами `MATCH | MISMATCH | OUT_OF_RANGE | UNREADABLE` и `anchor_digest`.
 - **Лог-вердикты** при наблюдении spec-файлов через `fs/observed` (событие уведомительное: результат тула оно менять не может, поэтому явные тулы — основной канал).
+
+## Гейты против регрессий (`<vv-quality-gates>`)
+
+Включаются секцией `<vv-quality-gates>` в overlay репозитория (`overlayPath`); без неё молчат. Повод — пакет, сломавший два критических сценария (выбор актора не переживал reload, холодный deep link на приватную страницу уходил на `/dashboard`) при зелёных unit-тестах и при уже существующем e2e-сценарии на это поведение.
+
+```xml
+<vv-quality-gates>
+<v2-since>2026-12-07</v2-since>                      <!-- пакеты с этой даты: v2 и гейты — ошибки -->
+<scenario-dirs>.agents/e2e/scenarios</scenario-dirs>
+<lifecycle-surfaces>                                  <!-- client state, роутинг, guard'ы, сессия -->
+**/src/frontend/entities/session/**
+</lifecycle-surfaces>
+<lifecycle-variants>reload, deep-link, new-tab, relogin, history, token-expiry</lifecycle-variants>
+<persisted-state-apis>localStorage, sessionStorage, indexedDB, document.cookie</persisted-state-apis>
+</vv-quality-gates>
+```
+
+- **Grandfathering по дате, а не по форме.** Пакет с датой ≥ `v2-since` не может уйти от v2-правил, написав `<tier>formal</tier>` без REQ (`spec-v2-required`, остальные v2-правила — ошибки). Старые пакеты получают новые правила предупреждениями — но только при переодобрении: первое одобрение строгое всегда.
+- **Шапка сценария** `<scenario-guards>` в `.md` сценария: `<paths>` (globs охраняемого кода), `<critical>yes</critical>`, `<lifecycle>` (какие варианты сценарий реально выполняет), `<regression-of>` (пакет, чью утёкшую регрессию он ловит).
+- **`scenario-carry`**: план, чьи `<file>` или пути спеки попадают в `<paths>` сценария, обязан его запускать — сценарий пинится при approve и требует receipt на закрытии.
+- **`lifecycle-matrix`**: спека на lifecycle-поверхности (glob или REQ `<surface>` client-state/routing/session/auth) отвечает на каждый вариант в `<lifecycle><LC-reload>…`: `<covered-by>` сценарий или `<excluded>` с причиной (её одобряет оператор вместе со спекой). `scenario-unplanned`: эти сценарии есть в плане.
+- **`persisted-state`**: хост ищет вызовы storage-API в файлах `<paths>`; спека объявляет ключи `PS-NNN` (`<key>`, `<store>`, `<format-change>`). Смена формата — миграция: `<compat>` (как читаются значения прошлой сборки) и сценарий, стартующий со storage в старом формате.
+- **Закрытие**: каждый сценарий плана — receipt `kind e2e|probe` со `scenario` на HEAD (`scenario-unrun`, `scenario-red`); прогон на `baseline_oid` одобрения отличает регрессию от старой поломки: зелёный на baseline и красный на HEAD — `scenario-regression`, не снимается ничем. Оговорки в evidence («no hard reload», «not tested», «skipped»…) — `evidence-gap-unrecorded`, пока не записаны `GAP-NNN` в `reviews/coverage-gaps.xml` с `<accepted-by>`. Прозаический e2e-отчёт без actor-receipts — `e2e-report-unreceipted`.
+- **Уроки и регрессии**: `<guard-scenario>` в файле урока — план с этим уроком запускает сценарий (`lesson-guard-unplanned`); спека с `<regression-of>` ссылается на урок и запускает сценарий с тем же `<regression-of>`. `spec_guard_metrics` считает утёкшие регрессии по пакетам и покрытие индекса сценариев.
 
 ## Sidecar-файлы пакета
 
@@ -91,6 +115,7 @@ risk: standard
       enabled: true
       probeTool: true       # spec_guard_lint
       approveTool: true     # spec_guard_approve (§K)
+      approveRequiresCleanLint: true  # approve отказывает при ошибках lint
       evidenceTool: true    # spec_guard_evidence (§M)
       stateTool: true       # spec_guard_state (vv_state для handoff)
       metricsTool: true     # spec_guard_metrics (метрики пакетов, калибровка порогов)

@@ -112,6 +112,7 @@ export function computePackageMetrics(input) {
         ...(fanout === undefined ? {} : { fanout }),
         decomposition: text(child(spec, 'impact'), 'decomposition') || 'none',
         ...(hours === undefined || Number.isNaN(hours) || hours < 0 ? {} : { executionHours: Math.round(hours * 10) / 10 }),
+        regressions: input.regressions ?? 0,
     };
 }
 function fanoutBucket(fanout) {
@@ -151,6 +152,8 @@ export function summarizeMetrics(all) {
         grants: sum((metrics) => metrics.grants),
         amendGrants: sum((metrics) => metrics.amendGrants),
         amendments: sum((metrics) => metrics.amendments),
+        regressions: sum((metrics) => metrics.regressions),
+        packagesWithRegressions: all.filter((metrics) => metrics.regressions > 0).length,
         byTier: group(tierOf, ['1', '2', '3', 'none']).map(([tier, list]) => ({
             tier, packages: list.length, addenda: sum((m) => m.addenda.total, list), grants: sum((m) => m.grants + m.amendGrants, list), amendments: sum((m) => m.amendments, list),
         })),
@@ -164,8 +167,7 @@ export function summarizeMetrics(all) {
         })),
     };
 }
-/** Plain-text report: the aggregate first, then one line per package with any execution signal. */
-export function renderMetrics(all, summary) {
+export function renderMetrics(all, summary, scenarios) {
     const pct = (part, whole) => (whole === 0 ? '0%' : `${Math.round((part / whole) * 100)}%`);
     const lines = [
         `vv metrics: ${summary.packages} packages (${summary.withReceipts} with receipts)`,
@@ -174,15 +176,17 @@ export function renderMetrics(all, summary) {
         `actor runs: ${summary.actorRuns} in ${summary.packagesWithActorRuns} packages${summary.actorRuns === 0 ? ' (no kind e2e/probe receipts yet: actor-run evidence is not measurable before them)' : ''}`,
         `addenda: ${AUTHORITIES.map((authority) => `${authority} ${summary.addenda[authority]}`).join(', ')}; packages with addenda ${summary.packagesWithAddenda}`,
         `grants: ${summary.grants} GRANT, ${summary.amendGrants} AMEND-GRANT; amendments ${summary.amendments}`,
+        `escaped regressions: ${summary.regressions} in ${summary.packagesWithRegressions} packages (scenarios/specs naming the package in <regression-of>)`,
+        ...(scenarios === undefined ? [] : [`scenarios: ${scenarios.total}, guarded ${scenarios.guarded} (${pct(scenarios.guarded, scenarios.total)}), critical ${scenarios.critical}, regression scenarios ${scenarios.regressionScenarios}${scenarios.guarded === 0 ? ' — no scenario declares <scenario-guards>: scenario-carry cannot select regressions yet' : ''}`]),
         'by tier: ' + summary.byTier.map((row) => `${row.tier}: ${row.packages} pkg, ${row.addenda} addenda, ${row.grants} grants, ${row.amendments} amendments`).join(' | '),
         'by census fan-out (consumer scopes) — cross-scope-fanout calibration:',
         ...summary.byFanout.map((row) => `  ${row.bucket.padEnd(9)} ${String(row.packages).padStart(3)} pkg, with addenda ${row.withAddenda} (${pct(row.withAddenda, row.packages)}), addenda ${row.addenda}, grants ${row.grants}, amendments ${row.amendments}`),
         'packages with execution signals (red receipts, actor runs, addenda, grants or amendments):',
     ];
-    const signal = all.filter((m) => m.receipts.red + m.receipts.actorRuns + m.addenda.total + m.grants + m.amendGrants + m.amendments > 0);
+    const signal = all.filter((m) => m.receipts.red + m.receipts.actorRuns + m.addenda.total + m.grants + m.amendGrants + m.amendments + m.regressions > 0);
     for (const m of signal) {
         const reds = RECEIPT_CATEGORIES.filter((category) => m.receipts.redBy[category] > 0).map((category) => `${category} ${m.receipts.redBy[category]}`).join(' ');
-        lines.push(`  ${m.id}: tier ${m.tier}, ${m.tasks} tasks, receipts ${m.receipts.total} (red ${m.receipts.red}${reds === '' ? '' : `: ${reds}`}), actor runs ${m.receipts.actorRuns}, addenda ${m.addenda.total}, grants ${m.grants + m.amendGrants}, amendments ${m.amendments}${m.fanout === undefined ? '' : `, fan-out ${m.fanout}`}${m.executionHours === undefined ? '' : `, ${m.executionHours} h`}`);
+        lines.push(`  ${m.id}: tier ${m.tier}, ${m.tasks} tasks, receipts ${m.receipts.total} (red ${m.receipts.red}${reds === '' ? '' : `: ${reds}`}), actor runs ${m.receipts.actorRuns}, addenda ${m.addenda.total}, grants ${m.grants + m.amendGrants}, amendments ${m.amendments}${m.fanout === undefined ? '' : `, fan-out ${m.fanout}`}${m.executionHours === undefined ? '' : `, ${m.executionHours} h`}${m.regressions > 0 ? `, ESCAPED REGRESSIONS ${m.regressions}` : ''}`);
     }
     if (signal.length === 0)
         lines.push('  none');

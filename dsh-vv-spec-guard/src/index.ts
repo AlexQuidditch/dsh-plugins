@@ -64,6 +64,7 @@ import {
 } from './execute.js'
 import { amendDeltaDigest, verifyAmendGrant } from './amend.js'
 import { computePackageState, renderVvState, type PackageState } from './state.js'
+import { parseQualityGates, parseScenarioGuards, type QualityGates, type ScenarioIndexEntry } from './lint.js'
 import { computePackageMetrics, renderMetrics, summarizeMetrics, type PackageMetrics } from './metrics.js'
 import { checkGrace, atRiskInvariants, tsPublicSurface, invariantObligations, auditGraceFile, applyGraceBaseline, graceBaselineFromAudits, parseGraceBaseline, serializeGraceBaseline, isLegacyGraceDialect, normalizeLegacyGraceHeader, parseGrace, GRACE_BASELINE_VERSION, type GraceCheckResult } from './grace.js'
 
@@ -77,6 +78,8 @@ export interface VvSpecGuardConfig {
   probeTool?: boolean
   /** Whether to register the spec_guard_approve tool (§K). Default: true. */
   approveTool?: boolean
+  /** spec_guard_approve refuses an artifact with lint errors (approval bookkeeping rules excluded). Default: true. */
+  approveRequiresCleanLint?: boolean
   /** Whether to register the spec_guard_evidence tool (§M). Default: true. */
   evidenceTool?: boolean
   /** Whether to register the spec_guard_census tool (P1). Default: true. */
@@ -394,6 +397,7 @@ export function parseReceiptsJsonl(text: string): {
         ...(typeof record.head_oid === 'string' ? { head_oid: record.head_oid } : {}),
         ...(typeof record.scenario === 'string' ? { scenario: record.scenario } : {}),
         ...(typeof record.ts === 'string' ? { ts: record.ts } : {}),
+        ...(record.baseline === true ? { baseline: true } : {}),
       })
     } catch (error) {
       malformed.push({ line: index + 1, error: error instanceof Error ? error.message : String(error) })
@@ -943,7 +947,7 @@ function createStateTool(ctx: Context): ToolDefinitionFace {
 }
 
 /** Read one package directory into its metrics (host I/O; the derivation is metrics.ts). */
-function readPackageMetrics(dir: string, archived: boolean): PackageMetrics {
+function readPackageMetrics(dir: string, archived: boolean, regressions = 0): PackageMetrics {
   const read = (name: string): string | undefined => {
     try {
       return readFileSync(join(dir, name), 'utf8')
@@ -964,6 +968,7 @@ function readPackageMetrics(dir: string, archived: boolean): PackageMetrics {
     archived,
     receipts: receiptsText === undefined ? [] : parseReceiptsJsonl(receiptsText).receipts,
     amendmentDirs,
+    regressions,
     ...optional('specText', read('spec.xml')),
     ...optional('planText', read('plan.xml')),
     ...optional('addendumText', read('impact-addendum.xml')),
@@ -976,7 +981,7 @@ function readPackageMetrics(dir: string, archived: boolean): PackageMetrics {
  * where they were caught, actor runs, addenda by authority, grants, amendments, and the census
  * fan-out table that calibrates cross-scope-fanout. Read-only and recomputed on every call.
  */
-function createMetricsTool(ctx: Context): ToolDefinitionFace {
+function createMetricsTool(ctx: Context, overlayPath: string): ToolDefinitionFace {
   return {
     name: 'spec_guard_metrics',
     description: 'Read-only vv pipeline metrics from package artifacts: red receipts by where they were caught (e2e, probe, test, typecheck, lint, build, overlay, other), actor runs, impact addenda by authority, GRANT / AMEND-GRANT lines, spec amendments, execution span (first to last receipt, hours), and outcomes by census fan-out bucket (the evidence for calibrating cross-scope-fanout) and by tier. scope: all (default) | live | archive; path: one package instead; format: summary (default) | jsonl (one JSON object per package).',
@@ -1014,9 +1019,39 @@ function createMetricsTool(ctx: Context): ToolDefinitionFace {
             ...(scope === 'live' ? [] : packageDirs(join(specsDir, 'archive')).map((dir) => ({ dir, archived: true }))),
           ]
         }
-        const metrics = entries.map((entry) => readPackageMetrics(entry.dir, entry.archived))
+        // Escaped regressions: every scenario <scenario-guards><regression-of> and spec <regression-of>
+        // that names a package. Counted over the whole repo, not just the selected packages.
+        let gates: QualityGates | undefined
+        try {
+          gates = parseQualityGates(readFileSync(join(repoRoot, overlayPath), 'utf8'))
+        } catch {
+          gates = undefined
+        }
+        const scenarios = gates === undefined ? [] : scenarioIndexFor(repoRoot, gates)
+        const regressionRefs = [
+          ...scenarios.flatMap((entry) => entry.regressionOf),
+          ...[...packageDirs(specsDir), ...packageDirs(join(specsDir, 'archive'))].flatMap((dir) => {
+            try {
+              const match = /<regression-of>([^<]*)<\/regression-of>/.exec(readFileSync(join(dir, 'spec.xml'), 'utf8'))
+              return match === null ? [] : [match[1].trim()]
+            } catch {
+              return []
+            }
+          }),
+        ].map((value) => value.replace(/\/+$/, '').split('/').pop() ?? value).filter((value) => value !== '')
+        const regressionsOf = (dir: string): number => {
+          const id = basename(dir)
+          return regressionRefs.filter((ref) => id === ref || id.startsWith(`${ref}-`)).length
+        }
+        const metrics = entries.map((entry) => readPackageMetrics(entry.dir, entry.archived, regressionsOf(entry.dir)))
         if (raw?.format === 'jsonl') return metrics.map((entry) => JSON.stringify(entry)).join('\n')
-        return renderMetrics(metrics, summarizeMetrics(metrics))
+        const stats = gates === undefined ? undefined : {
+          total: scenarios.length,
+          guarded: scenarios.filter((entry) => entry.guarded).length,
+          critical: scenarios.filter((entry) => entry.critical).length,
+          regressionScenarios: scenarios.filter((entry) => entry.regressionOf.length > 0).length,
+        }
+        return renderMetrics(metrics, summarizeMetrics(metrics), stats)
       } catch (error) {
         return `[spec-guard] metrics failed: ${error instanceof Error ? error.message : String(error)}`
       }
@@ -1406,7 +1441,279 @@ function escapeXml(value: string): string {
 // ── Tool registration ───────────────────────────────────────────────────────
 
 /** `spec_guard_lint`: the deterministic probe over one package or XML file. */
-function createLintTool(ctx: Context, verdictMaxChars: number, gating: { fanoutMode: 'warn' | 'error'; fanoutThreshold: number; cascadeThreshold: number; maxBlockingObligations?: number; overlayPath: string }): ToolDefinitionFace {
+
+/** YYYY-MM-DD of the nearest .vvoc/specs package directory in a path (archive suffixes allowed). */
+export function packageDateOf(path: string): string | undefined {
+  const segments = path.replace(/\\/g, '/').split('/').reverse()
+  for (const segment of segments) {
+    const match = /^(\d{4}-\d{2}-\d{2})-/.exec(segment)
+    if (match !== null) return match[1]
+  }
+  return undefined
+}
+
+/** <guard-scenario> paths of a lesson file (whitespace-separated, possibly several elements). */
+function lessonGuardScenarios(text: string): string[] {
+  const out: string[] = []
+  for (const match of text.matchAll(/<guard-scenario>([\s\S]*?)<\/guard-scenario>/g)) {
+    out.push(...(match[1] ?? '').split(/\s+/).map((value) => value.trim()).filter((value) => value !== ''))
+  }
+  return out
+}
+
+/** Every *.md scenario directly under the gate's scenario dirs, with its <scenario-guards> header. */
+function scenarioIndexFor(repoRoot: string, gates: QualityGates): ScenarioIndexEntry[] {
+  const out: ScenarioIndexEntry[] = []
+  for (const dir of gates.scenarioDirs) {
+    const absolute = join(repoRoot, dir)
+    if (!existsSync(absolute)) continue
+    for (const name of readdirSync(absolute).filter((entry) => entry.endsWith('.md') && entry.toLowerCase() !== 'readme.md').sort()) {
+      try {
+        out.push(parseScenarioGuards(`${dir.replace(/\/+$/, '')}/${name}`, readFileSync(join(absolute, name), 'utf8')))
+      } catch {
+        // unreadable scenario: it simply does not join the index
+      }
+    }
+  }
+  return out
+}
+
+const SOURCE_FILE_RE = /\.(?:[cm]?[jt]sx?|vue)$/
+const TEST_FILE_RE = /\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\//
+
+/**
+ * Spec <paths> source files (non-delete; directories walked, at most 400 files) whose text calls a
+ * persisted-state API. A plain substring scan: false positives cost a <persisted-state> declaration.
+ */
+function persistedStateFilesFor(specText: string, repoRoot: string, gates: QualityGates): string[] {
+  let root: XmlNode
+  try {
+    root = parseXmlLite(specText)
+  } catch {
+    return []
+  }
+  const apis = gates.persistedStateApis
+  const pathsEl = root.children.find((child) => child.name === 'paths')
+  const declared = (pathsEl?.children ?? [])
+    .filter((entry) => (entry.children.find((child) => child.name === 'role')?.text ?? '').trim() !== 'delete')
+    .map((entry) => (entry.children.find((child) => child.name === 'path')?.text ?? '').trim().replace(/^\.\//, '').replace(/\/+$/, ''))
+    .filter((path) => path !== '' && !/[*?{]/.test(path))
+  const files: string[] = []
+  const walk = (relative: string): void => {
+    if (files.length >= 400) return
+    const absolute = join(repoRoot, relative)
+    let stats
+    try {
+      stats = statSync(absolute)
+    } catch {
+      return
+    }
+    if (stats.isDirectory()) {
+      if (/(?:^|\/)(?:node_modules|dist|\.git)$/.test(relative)) return
+      for (const name of readdirSync(absolute).sort()) walk(`${relative}/${name}`)
+    } else if (SOURCE_FILE_RE.test(relative) && !TEST_FILE_RE.test(relative)) {
+      files.push(relative)
+    }
+  }
+  for (const path of declared) walk(path)
+  return files.filter((file) => {
+    try {
+      const text = readFileSync(join(repoRoot, file), 'utf8')
+      return apis.some((api) => text.includes(api))
+    } catch {
+      return false
+    }
+  })
+}
+
+/** reviews/**\/*.md of a package (package-relative paths), bounded to 200 files. */
+function reviewTextsFor(packageDir: string): Array<{ path: string; text: string }> {
+  const out: Array<{ path: string; text: string }> = []
+  const walk = (relative: string): void => {
+    const absolute = join(packageDir, relative)
+    let names: string[]
+    try {
+      names = readdirSync(absolute).sort()
+    } catch {
+      return
+    }
+    for (const name of names) {
+      if (out.length >= 200) return
+      const child = `${relative}/${name}`
+      try {
+        if (statSync(join(packageDir, child)).isDirectory()) walk(child)
+        else if (name.endsWith('.md')) out.push({ path: child, text: readFileSync(join(packageDir, child), 'utf8') })
+      } catch {
+        // unreadable review file: skip
+      }
+    }
+  }
+  walk('reviews')
+  return out
+}
+
+/** Gate settings the lint host needs (spec_guard_lint and the lint gate of spec_guard_approve). */
+interface LintGating { fanoutMode: 'warn' | 'error'; fanoutThreshold: number; cascadeThreshold: number; maxBlockingObligations?: number; overlayPath: string }
+
+interface ArtifactLintResult { name: string; path: string; text: string; verdict: LintVerdict }
+
+/**
+ * Host side of one lint run: read the package sidecars and repo context (approvals, receipts,
+ * census, overlay tier policy and quality gates, lessons, the e2e scenario index, persisted-state
+ * scan, reviews and coverage gaps) and lint each artifact. `read` resolves a path the way the
+ * caller's tool does (session fs for spec_guard_lint, the local disk for spec_guard_approve).
+ */
+async function lintArtifacts(
+  read: (path: string) => Promise<string>,
+  files: Array<{ name: string; path: string }>,
+  packagePath: string,
+  absolutePackagePath: string,
+  gating: LintGating,
+  extraOptions: Partial<PlanLintOptions> = {},
+): Promise<{ prelude: string[]; results: ArtifactLintResult[] }> {
+  const prelude: string[] = []
+  const results: ArtifactLintResult[] = []
+      // §K: the sidecar is a host-side read; the engine only sees parsed entries.
+      let approvalEntries: ApprovalEntry[] = []
+      let supersededEntries: ApprovalEntry[] = []
+      let approvalSidecarPresent = false
+      try {
+        const sidecarText = await read(packageSidecarPath(packagePath, 'approvals.json'))
+        approvalSidecarPresent = true
+        try {
+          const sidecar = parseApprovalsFile(sidecarText)
+          approvalEntries = sidecar.approvals
+          supersededEntries = sidecar.superseded
+        } catch {
+          // Corrupt sidecar: behave like a pre-§K package (approval-unverified
+          // warning) instead of failing the whole lint.
+          approvalEntries = []
+        }
+      } catch {
+        // No approvals.json: pre-§K packages stay valid, just unverified.
+      }
+
+      // §L: receipts are only needed for plan.xml, but reading once per call is cheap.
+      let receipts: ReceiptLike[] = []
+      const receiptWarnings: Array<{ rule: string; message: string }> = []
+      try {
+        const parsed = parseReceiptsJsonl(await read(packageSidecarPath(packagePath, 'receipts.jsonl')))
+        receipts = parsed.receipts
+        for (const malformed of parsed.malformed) {
+          receiptWarnings.push({ rule: 'receipt-malformed', message: `receipts.jsonl line ${malformed.line}: ${malformed.error}` })
+        }
+      } catch {
+        // No receipts.jsonl: only applied plans (or explicit checkReceipts) require receipts.
+      }
+
+      let specText: string | undefined
+      const spec = files.find((file) => file.name === 'spec.xml')
+      if (spec !== undefined) {
+        try {
+          specText = await read(spec.path)
+        } catch {
+          prelude.push(`[spec-guard] cannot read ${spec.path}`)
+        }
+      } else if (files.some((file) => file.name === 'plan.xml')) {
+        // A plan linted on its own still reads its sibling spec (coverage, lifecycle, lessons).
+        try {
+          specText = await read(`${packagePath.replace(/\/+$/, '')}/spec.xml`)
+        } catch {
+          specText = undefined
+        }
+      }
+
+      // P1: the HOST recomputes the census for the spec (host/engine split). The
+      // pure engine only compares these values; it never runs the census itself.
+      let censusData: CensusLintData | undefined
+      let tierPolicy: RepoTierPolicy | undefined
+      const repoRoot = gitRepoRoot(absolutePackagePath)
+      if (specText !== undefined) {
+        try {
+          const specRoot = parseXmlLite(specText)
+          if (repoRoot !== undefined) censusData = await recomputeCensusForSpec(specRoot, repoRoot, gating)
+        } catch {
+          // spec unparsable: lintSpec reports it; census-dependent rules degrade.
+        }
+      }
+      // tier-floor / verify-profile: the repo overlay is the single source of the path
+      // signals; without it (or with an unparsable section) those checks stay silent.
+      let qualityGates: QualityGates | undefined
+      if (repoRoot !== undefined) {
+        try {
+          const overlayText = await read(join(repoRoot, gating.overlayPath))
+          qualityGates = parseQualityGates(overlayText)
+          tierPolicy = parseRepoTierPolicy(overlayText)
+        } catch {
+          tierPolicy = undefined
+          prelude.push(`[spec-guard] no tier policy: ${gating.overlayPath} unreadable or its <tier-signals> unparsable (tier-floor unchecked)`)
+        }
+      }
+
+      // lesson-ref / lesson-unreferenced / lesson-carry: the repo lessons index, with file existence.
+      let lessonIndex: LessonIndexEntry[] | undefined
+      if (repoRoot !== undefined && existsSync(join(repoRoot, '.vvoc/lessons/index.xml'))) {
+        lessonIndex = parseLessonIndex(readFileSync(join(repoRoot, '.vvoc/lessons/index.xml'), 'utf8')).map((entry) => {
+          const lessonPath = entry.path === '' ? '' : isAbsolute(entry.path) ? entry.path : join(repoRoot, entry.path)
+          const exists = lessonPath !== '' && existsSync(lessonPath)
+          return { ...entry, exists, guardScenarios: exists ? lessonGuardScenarios(readFileSync(lessonPath, 'utf8')) : [] }
+        })
+      }
+
+      // Regression gates: package date, the e2e scenario index, persisted-state scan, reviews, gaps.
+      const packageDate = packageDateOf(absolutePackagePath)
+      const scenarioIndex = repoRoot !== undefined && qualityGates !== undefined ? scenarioIndexFor(repoRoot, qualityGates) : undefined
+      const persistedStateFiles = repoRoot !== undefined && specText !== undefined && qualityGates !== undefined ? persistedStateFilesFor(specText, repoRoot, qualityGates) : undefined
+      const reviewTexts = reviewTextsFor(absolutePackagePath)
+      const gapsPath = join(absolutePackagePath, 'reviews', 'coverage-gaps.xml')
+      const coverageGapsText = existsSync(gapsPath) ? readFileSync(gapsPath, 'utf8') : undefined
+      const planBaselineOid = approvalEntries.filter((entry) => entry.artifact === 'plan.xml').pop()?.baseline_oid
+
+      for (const file of files) {
+        let text: string
+        try {
+          text = await read(file.path)
+        } catch (error) {
+          prelude.push(`${file.path}: unreadable (${error instanceof Error ? error.message : String(error)})`)
+          continue
+        }
+        const approvalEntry = approvalEntries.filter((entry) => entry.artifact === file.name).pop()
+        // Scenario pins and actor-run freshness are host reads (files, git) for plan.xml only.
+        const scenarioPins = file.name === 'plan.xml' && repoRoot !== undefined ? scenarioPinsFor(text, repoRoot, approvalEntries) : undefined
+        const actorRunFreshness = file.name === 'plan.xml' && repoRoot !== undefined ? actorRunFreshnessFor(text, repoRoot, receipts) : undefined
+        const supersededSpecDigests = file.name === 'spec.xml' ? supersededEntries.filter((entry) => entry.artifact === 'spec.xml').map((entry) => entry.sha256) : []
+        const programLink = file.name === 'spec.xml' && repoRoot !== undefined ? programLinkFor(text, isAbsolute(file.path) ? file.path : join(absolutePackagePath, basename(file.path)), repoRoot) : undefined
+        const lintOptions: PlanLintOptions = {
+          ...(specText === undefined ? {} : { specText }),
+          ...(approvalEntry === undefined ? {} : { approval: { sha256: approvalEntry.sha256 } }),
+          currentSha256: sha256Hex(text),
+          approvalSidecarPresent,
+          receipts,
+          ...(censusData === undefined ? {} : { census: censusData }),
+          ...(tierPolicy === undefined ? {} : { tierPolicy }),
+          ...(scenarioPins === undefined ? {} : { scenarioPins }),
+          ...(actorRunFreshness === undefined ? {} : { actorRunFreshness }),
+          ...(supersededSpecDigests.length === 0 ? {} : { supersededSpecDigests }),
+          ...(programLink === undefined ? {} : { programLink }),
+          ...(lessonIndex === undefined ? {} : { lessonIndex }),
+          ...(packageDate === undefined ? {} : { packageDate }),
+          ...(qualityGates === undefined ? {} : { qualityGates }),
+          ...(scenarioIndex === undefined ? {} : { scenarioIndex }),
+          ...(persistedStateFiles === undefined ? {} : { persistedStateFiles }),
+          ...(file.name === 'plan.xml' ? { reviewTexts } : {}),
+          ...(file.name === 'plan.xml' && coverageGapsText !== undefined ? { coverageGapsText } : {}),
+          ...(file.name === 'plan.xml' && planBaselineOid !== undefined ? { baselineOid: planBaselineOid } : {}),
+          ...extraOptions,
+        }
+        const verdict = lintFile(file.name, text, lintOptions)
+        if (file.name === 'plan.xml' && receiptWarnings.length > 0) verdict.warnings.push(...receiptWarnings)
+        results.push({ name: file.name, path: file.path, text, verdict })
+      }
+
+  return { prelude, results }
+}
+
+function createLintTool(ctx: Context, verdictMaxChars: number, gating: LintGating): ToolDefinitionFace {
   return {
     name: 'spec_guard_lint',
     description: 'Детерминированная проверка .vvoc spec/plan XML-артефактов: линт одного файла (spec.xml/plan.xml) или пакета .vvoc/specs/YYYY-MM-DD-<slug>/. Для plan.xml подхватывает sibling spec.xml. Путь может быть абсолютным или относительным — относительный разрешается от текущего рабочего каталога сессии (например .vvoc/specs/2026-11-07-<slug>/). Проверяет статус/идентичности/ссылки/циклы/полноту, §K stale-approval по approvals.json, §L receipt-missing/receipt-failed по receipts.jsonl и печатает risk: standard|mandatory (§N) для plan.xml.',
@@ -1438,117 +1745,20 @@ function createLintTool(ctx: Context, verdictMaxChars: number, gating: { fanoutM
       }
       const packagePath = isFile ? dirname(requestPath) : requestPath
 
-      // §K: the sidecar is a host-side read; the engine only sees parsed entries.
-      let approvalEntries: ApprovalEntry[] = []
-      let supersededEntries: ApprovalEntry[] = []
-      let approvalSidecarPresent = false
-      try {
-        const sidecarText = await readArtifact(fs, packageSidecarPath(packagePath, 'approvals.json'), cwd, exec?.signal)
-        approvalSidecarPresent = true
-        try {
-          const sidecar = parseApprovalsFile(sidecarText)
-          approvalEntries = sidecar.approvals
-          supersededEntries = sidecar.superseded
-        } catch {
-          // Corrupt sidecar: behave like a pre-§K package (approval-unverified
-          // warning) instead of failing the whole lint.
-          approvalEntries = []
-        }
-      } catch {
-        // No approvals.json: pre-§K packages stay valid, just unverified.
-      }
-
-      // §L: receipts are only needed for plan.xml, but reading once per call is cheap.
-      let receipts: ReceiptLike[] = []
-      const receiptWarnings: Array<{ rule: string; message: string }> = []
-      try {
-        const parsed = parseReceiptsJsonl(await readArtifact(fs, packageSidecarPath(packagePath, 'receipts.jsonl'), cwd, exec?.signal))
-        receipts = parsed.receipts
-        for (const malformed of parsed.malformed) {
-          receiptWarnings.push({ rule: 'receipt-malformed', message: `receipts.jsonl line ${malformed.line}: ${malformed.error}` })
-        }
-      } catch {
-        // No receipts.jsonl: only applied plans (or explicit checkReceipts) require receipts.
-      }
-
-      let specText: string | undefined
-      const spec = files.find((file) => file.name === 'spec.xml')
-      if (spec !== undefined) {
-        try {
-          specText = await readArtifact(fs, spec.path, cwd, exec?.signal)
-        } catch {
-          lines.push(`[spec-guard] cannot read ${spec.path}`)
-        }
-      }
-
-      // P1: the HOST recomputes the census for the spec (host/engine split). The
-      // pure engine only compares these values; it never runs the census itself.
-      let censusData: CensusLintData | undefined
-      let tierPolicy: RepoTierPolicy | undefined
-      const repoRoot = gitRepoRoot(resolveToolPath(packagePath, cwd))
-      if (specText !== undefined) {
-        try {
-          const specRoot = parseXmlLite(specText)
-          if (repoRoot !== undefined) censusData = await recomputeCensusForSpec(specRoot, repoRoot, gating)
-        } catch {
-          // spec unparsable: lintSpec reports it; census-dependent rules degrade.
-        }
-      }
-      // tier-floor / verify-profile: the repo overlay is the single source of the path
-      // signals; without it (or with an unparsable section) those checks stay silent.
-      if (repoRoot !== undefined) {
-        try {
-          tierPolicy = parseRepoTierPolicy(await readArtifact(fs, join(repoRoot, gating.overlayPath), cwd, exec?.signal))
-        } catch {
-          tierPolicy = undefined
-          lines.push(`[spec-guard] no tier policy: ${gating.overlayPath} unreadable or its <tier-signals> unparsable (tier-floor unchecked)`)
-        }
-      }
-
-      // lesson-ref / lesson-unreferenced / lesson-carry: the repo lessons index, with file existence.
-      let lessonIndex: LessonIndexEntry[] | undefined
-      if (repoRoot !== undefined && existsSync(join(repoRoot, '.vvoc/lessons/index.xml'))) {
-        lessonIndex = parseLessonIndex(readFileSync(join(repoRoot, '.vvoc/lessons/index.xml'), 'utf8'))
-          .map((entry) => ({ ...entry, exists: entry.path !== '' && existsSync(isAbsolute(entry.path) ? entry.path : join(repoRoot, entry.path)) }))
-      }
-
-      for (const file of files) {
-        let text: string
-        try {
-          text = await readArtifact(fs, file.path, cwd, exec?.signal)
-        } catch (error) {
-          lines.push(`${file.path}: unreadable (${error instanceof Error ? error.message : String(error)})`)
-          continue
-        }
-        const approvalEntry = approvalEntries.filter((entry) => entry.artifact === file.name).pop()
-        // Scenario pins and actor-run freshness are host reads (files, git) for plan.xml only.
-        const scenarioPins = file.name === 'plan.xml' && repoRoot !== undefined ? scenarioPinsFor(text, repoRoot, approvalEntries) : undefined
-        const actorRunFreshness = file.name === 'plan.xml' && repoRoot !== undefined ? actorRunFreshnessFor(text, repoRoot, receipts) : undefined
-        const supersededSpecDigests = file.name === 'spec.xml' ? supersededEntries.filter((entry) => entry.artifact === 'spec.xml').map((entry) => entry.sha256) : []
-        const programLink = file.name === 'spec.xml' && repoRoot !== undefined ? programLinkFor(text, resolveToolPath(file.path, cwd), repoRoot) : undefined
-        const lintOptions: PlanLintOptions = {
-          ...(specText === undefined ? {} : { specText }),
-          ...(approvalEntry === undefined ? {} : { approval: { sha256: approvalEntry.sha256 } }),
-          currentSha256: sha256Hex(text),
-          approvalSidecarPresent,
-          receipts,
-          ...(censusData === undefined ? {} : { census: censusData }),
-          ...(tierPolicy === undefined ? {} : { tierPolicy }),
-          ...(scenarioPins === undefined ? {} : { scenarioPins }),
-          ...(actorRunFreshness === undefined ? {} : { actorRunFreshness }),
-          ...(supersededSpecDigests.length === 0 ? {} : { supersededSpecDigests }),
-          ...(programLink === undefined ? {} : { programLink }),
-          ...(lessonIndex === undefined ? {} : { lessonIndex }),
-        }
-        const verdict = lintFile(file.name, text, lintOptions)
-        if (file.name === 'plan.xml' && receiptWarnings.length > 0) verdict.warnings.push(...receiptWarnings)
-        lines.push(`${file.path}: ${verdictLine(verdict, verdictMaxChars)}`)
-        if (file.name === 'plan.xml') lines.push(riskOutputLine(classifyPlanRisk(text)))
-        // Bounded detail lines: errors first (stale-approval is re-ordered to
-        // the front by verdictLine's caller order) so §K/§L findings surface in
-        // package mode; warnings such as approval-unverified/receipt-malformed
-        // follow while the budget lasts.
-        for (const finding of [...verdict.errors, ...verdict.warnings].slice(0, 8)) {
+      const { prelude, results } = await lintArtifacts(
+        (path) => readArtifact(fs, path, cwd, exec?.signal),
+        files,
+        packagePath,
+        resolveToolPath(packagePath, cwd),
+        gating,
+      )
+      lines.push(...prelude)
+      for (const result of results) {
+        lines.push(`${result.path}: ${verdictLine(result.verdict, verdictMaxChars)}`)
+        if (result.name === 'plan.xml') lines.push(riskOutputLine(classifyPlanRisk(result.text)))
+        // Bounded detail lines: errors first so §K/§L findings surface in package mode;
+        // warnings such as approval-unverified/receipt-malformed follow while the budget lasts.
+        for (const finding of [...result.verdict.errors, ...result.verdict.warnings].slice(0, 8)) {
           lines.push(`  [${finding.rule}] ${finding.message}`)
         }
       }
@@ -1583,6 +1793,9 @@ function createLintTool(ctx: Context, verdictMaxChars: number, gating: { fanoutM
   }
 }
 
+/** Rules about the approval record itself, which spec_guard_approve is about to write. */
+const APPROVAL_BOOKKEEPING_RULES = new Set(['stale-approval', 'scenario-stale-approval', 'scenario-unpinned', 'amendment-unrecorded'])
+
 /**
  * `spec_guard_approve`: §K host-issued approval digest.
  *
@@ -1590,7 +1803,7 @@ function createLintTool(ctx: Context, verdictMaxChars: number, gating: { fanoutM
  * the top-level status is `approved`, hashes the RAW file bytes, and upserts the
  * sidecar entry. A non-approved artifact is a typed refusal and never written.
  */
-function createApproveTool(ctx: Context): ToolDefinitionFace {
+function createApproveTool(ctx: Context, gating: LintGating, requireCleanLint: boolean): ToolDefinitionFace {
   return {
     name: 'spec_guard_approve',
     description: '§K digest-одобрение: хост сам считает SHA-256 сырых байтов approved-артефакта и пишет/обновляет запись в <package>/approvals.json ({approvals:[{artifact,sha256,status_at_approval,approved_at}]}, последняя запись на артефакт побеждает). Принимает spec.xml/plan.xml или директорию пакета (тогда одобряются оба существующих артефакта). Одобрение plan.xml также пинит sha256 каждого файла <verification><scenario> как запись scenario:<path>; если такого файла нет — отказ для plan.xml. Если top-level status не approved — типизированный отказ "status must be approved, found X" и НИЧЕГО не пишется. Возвращает артефакт, полный sha256 и путь sidecar.',
@@ -1671,6 +1884,25 @@ function createApproveTool(ctx: Context): ToolDefinitionFace {
           if (status !== 'approved') {
             lines.push(`${artifact.name}: REFUSED (status must be approved, found ${status ?? 'missing'})`)
             continue
+          }
+          // Lint gate: a digest is never recorded over lint errors. Approval-bookkeeping rules are
+          // excluded — this call is what records the digest and the scenario pins they check.
+          if (requireCleanLint) {
+            const { results } = await lintArtifacts(
+              async (path) => readFileSync(isAbsolute(path) ? path : join(packageDir, basename(path)), 'utf8'),
+              [{ name: artifact.name, path: artifact.path }],
+              packageDir,
+              packageDir,
+              gating,
+              // First approval = the draft→approved transition: linted strictly (no grandfathering).
+              { firstApproval: !approvals.some((entry) => entry.artifact === artifact.name) },
+            )
+            const blocking = (results[0]?.verdict.errors ?? []).filter((finding) => !APPROVAL_BOOKKEEPING_RULES.has(finding.rule))
+            if (blocking.length > 0) {
+              lines.push(`${artifact.name}: REFUSED (${blocking.length} lint error(s) — fix them, then approve; spec_guard_lint shows the full verdict)`)
+              for (const finding of blocking.slice(0, 8)) lines.push(`  [${finding.rule}] ${finding.message}`)
+              continue
+            }
           }
           // A plan pins its actor scenarios with it: the architect approves them together, and
           // a later edit is scenario-stale-approval. A named scenario that does not exist yet
@@ -1853,7 +2085,7 @@ function applyBody(
   // covering boot orders where a bundle row applies before the host tools
   // registry exists.
   const definitions: ToolDefinitionFace[] = []
-  if (config.probeTool !== false) definitions.push(createLintTool(ctx, verdictMaxChars, {
+  const gating: LintGating = {
     fanoutMode: config.crossScopeFanoutMode ?? 'error',
     fanoutThreshold: config.crossScopeFanoutThreshold ?? 3,
     cascadeThreshold: config.cascadeConcentrationThreshold ?? 5,
@@ -1861,8 +2093,9 @@ function applyBody(
     ...(config.maxBlockingInvariantObligations === undefined
       ? {}
       : { maxBlockingObligations: config.maxBlockingInvariantObligations }),
-  }))
-  if (config.approveTool !== false) definitions.push(createApproveTool(ctx))
+  }
+  if (config.probeTool !== false) definitions.push(createLintTool(ctx, verdictMaxChars, gating))
+  if (config.approveTool !== false) definitions.push(createApproveTool(ctx, gating, config.approveRequiresCleanLint !== false))
   if (config.evidenceTool !== false) definitions.push(createEvidenceTool(ctx))
   if (config.censusTool !== false) definitions.push(createCensusTool())
   if (config.undeclaredDeletionTool !== false) definitions.push(createUndeclaredDeletionTool())
@@ -1871,7 +2104,7 @@ function applyBody(
   if (config.graceTool !== false) definitions.push(createGraceTool())
   if (config.invariantTestsTool !== false) definitions.push(createInvariantTestsTool())
   if (config.stateTool !== false) definitions.push(createStateTool(ctx))
-  if (config.metricsTool !== false) definitions.push(createMetricsTool(ctx))
+  if (config.metricsTool !== false) definitions.push(createMetricsTool(ctx, gating.overlayPath))
   if (definitions.length === 0) return
 
   const registerDefinitions = (tools: ToolsFace): (() => void) => {

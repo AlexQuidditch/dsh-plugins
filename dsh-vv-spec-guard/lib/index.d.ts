@@ -9,6 +9,8 @@ export interface VvSpecGuardConfig {
     probeTool?: boolean;
     /** Whether to register the spec_guard_approve tool (§K). Default: true. */
     approveTool?: boolean;
+    /** spec_guard_approve refuses an artifact with lint errors (approval bookkeeping rules excluded). Default: true. */
+    approveRequiresCleanLint?: boolean;
     /** Whether to register the spec_guard_evidence tool (§M). Default: true. */
     evidenceTool?: boolean;
     /** Whether to register the spec_guard_census tool (P1). Default: true. */
@@ -94,5 +96,8 @@ export declare function parseReceiptsJsonl(text: string): {
  * UNREADABLE.
  */
 export declare function evidenceVerdict(fileText: string | null, startLine: number, endLine: number, excerpt: string): string;
+/** `spec_guard_lint`: the deterministic probe over one package or XML file. */
+/** YYYY-MM-DD of the nearest .vvoc/specs package directory in a path (archive suffixes allowed). */
+export declare function packageDateOf(path: string): string | undefined;
 export declare function apply(ctx: Context, config?: VvSpecGuardConfig): void;
 export {};
