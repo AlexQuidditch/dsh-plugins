@@ -23,6 +23,10 @@ export interface VvSpecGuardConfig {
     graceTool?: boolean;
     /** Whether to register the spec_guard_invariant_tests tool (invariant→property-test). Default: true. */
     invariantTestsTool?: boolean;
+    /** Whether to register the spec_guard_state tool (vv pipeline state for handoff). Default: true. */
+    stateTool?: boolean;
+    /** Whether to register the spec_guard_metrics tool (package metrics, threshold calibration). Default: true. */
+    metricsTool?: boolean;
     /** Character cap of one logged verdict line. Default: 200. */
     verdictMaxChars?: number;
     /** cross-scope-fanout enforcement mode (follow-up #1 calibration). 'warn' = advisory;
@@ -31,6 +35,15 @@ export interface VvSpecGuardConfig {
     crossScopeFanoutMode?: 'warn' | 'error';
     /** Distinct-production-consumer-scope fan-out threshold. Default: 3 (calibrated). */
     crossScopeFanoutThreshold?: number;
+    /** Repo-relative overlay carrying <tier-signals> and <verify-profiles>. Default: .dsh/overlays/repo-runtime.md. */
+    overlayPath?: string;
+    /**
+     * How many pending invariant obligations may BLOCK plan-close. Default: 5.
+     * One shared-symbol change surfaced 33 behavioral invariants in the real corpus and 3675
+     * exist repo-wide; blocking on all of them gets the gate bypassed. Beyond the budget the
+     * remaining obligations stay listed as warnings. 0 makes them advisory only.
+     */
+    maxBlockingInvariantObligations?: number;
     /** Shared-surface deletions/renames in one task before cascade-concentration fires.
      *  Default: 5 (calibrated). */
     cascadeConcentrationThreshold?: number;

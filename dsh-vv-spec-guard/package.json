@@ -2,7 +2,7 @@
   "name": "dsh-vv-spec-guard",
   "version": "0.2.0",
   "private": true,
-  "description": "DSH plugin bundle: vv SpecGuard — deterministic lint of .vvoc spec/plan XML artifacts with digest-bound approvals (spec_guard_approve), verification-receipt gates, byte-exact evidence anchors (spec_guard_evidence), and a deterministic plan risk classifier",
+  "description": "DSH plugin bundle: vv SpecGuard \u2014 deterministic lint of .vvoc spec/plan XML artifacts with digest-bound approvals (spec_guard_approve), verification-receipt gates, byte-exact evidence anchors (spec_guard_evidence), and a deterministic plan risk classifier",
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -19,7 +19,8 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "build": "tsc -p tsconfig.json",
+    "test": "node lint.p1.test.mjs && node lint.p3.test.mjs && node lint.p4.test.mjs && node lint.amend.test.mjs && node lint.v2census.test.mjs && node lint.grace.test.mjs && node lint.graceaudit.test.mjs && node lint.invariant.test.mjs && node lint.vue.test.mjs && node lint.submodule.test.mjs && node lint.specv2.test.mjs && node lint.tierfloor.test.mjs && node lint.actorproof.test.mjs && node lint.scenariopin.test.mjs && node lint.planpaths.test.mjs && node lint.amendment.test.mjs && node lint.lessons.test.mjs && node state.test.mjs && node metrics.test.mjs && node census.test.mjs"
   },
   "files": [
     "lib/index.js",
@@ -27,12 +28,16 @@
     "lib/census.js",
     "lib/execute.js",
     "lib/amend.js",
+    "lib/state.js",
+    "lib/metrics.js",
     "lib/grace.js",
     "lib/index.d.ts",
     "lib/lint.d.ts",
     "lib/census.d.ts",
     "lib/execute.d.ts",
     "lib/amend.d.ts",
+    "lib/state.d.ts",
+    "lib/metrics.d.ts",
     "lib/grace.d.ts",
     "schemas/census-contract.json",
     "schemas/lint-rules.json",

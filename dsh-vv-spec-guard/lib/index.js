@@ -27,14 +27,16 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
-import { classifyPlanRisk, lintAddendum, lintInvariantVerification, lintPlan, lintProgram, lintSpec, parseXmlLite, } from './lint.js';
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep as pathSep } from 'node:path';
+import { classifyPlanRisk, lintAddendum, lintInvariantVerification, lintPlan, lintProgram, lintSpec, parseXmlLite, parseRepoTierPolicy, planScenarioPaths, planTaskFiles, parseLessonIndex, } from './lint.js';
 import { runCensusCached, createScopeProgram } from './census.js';
 import { checkUndeclaredDeletions, computeStaleImpact, } from './execute.js';
 import { amendDeltaDigest, verifyAmendGrant } from './amend.js';
-import { checkGrace, atRiskInvariants, tsPublicSurface, invariantObligations } from './grace.js';
+import { computePackageState, renderVvState } from './state.js';
+import { computePackageMetrics, renderMetrics, summarizeMetrics } from './metrics.js';
+import { checkGrace, atRiskInvariants, tsPublicSurface, invariantObligations, auditGraceFile, applyGraceBaseline, graceBaselineFromAudits, parseGraceBaseline, serializeGraceBaseline, isLegacyGraceDialect, normalizeLegacyGraceHeader, parseGrace, GRACE_BASELINE_VERSION } from './grace.js';
 export const name = 'vv-spec-guard';
 /**
  * Read one artifact through the fs service.
@@ -142,16 +144,25 @@ export function lintFile(name, text, options = {}) {
     }
     return { errors: [{ rule: 'unknown', message: `unknown artifact ${name}` }], warnings: [] };
 }
-/** Parse approvals.json tolerantly; throws when the file is corrupt. */
-function parseApprovals(text) {
+/**
+ * Parse approvals.json tolerantly (throws when the file is corrupt), with its history:
+ * `approvals` holds the live digest per artifact, `superseded` the approved digests a later
+ * approval of changed bytes replaced (amendment-unrecorded input).
+ */
+function parseApprovalsFile(text) {
     const parsed = JSON.parse(text);
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
         throw new Error('expected a JSON object');
     const approvals = parsed.approvals;
     if (!Array.isArray(approvals))
         throw new Error('expected an "approvals" array');
+    const superseded = parsed.superseded;
+    return { approvals: approvalEntries(approvals), superseded: Array.isArray(superseded) ? approvalEntries(superseded) : [] };
+}
+/** Well-formed approval entries of a JSON array (malformed items are dropped). */
+function approvalEntries(items) {
     const entries = [];
-    for (const item of approvals) {
+    for (const item of items) {
         if (item === null || typeof item !== 'object' || Array.isArray(item))
             continue;
         const record = item;
@@ -210,8 +221,13 @@ export function parseReceiptsJsonl(text) {
             const record = parsed;
             receipts.push({
                 ...(typeof record.task_id === 'string' ? { task_id: record.task_id } : {}),
+                ...(typeof record.ac_id === 'string' ? { ac_id: record.ac_id } : {}),
                 ...(typeof record.command === 'string' ? { command: record.command } : {}),
                 ...(typeof record.exit_code === 'number' ? { exit_code: record.exit_code } : {}),
+                ...(typeof record.kind === 'string' ? { kind: record.kind } : {}),
+                ...(typeof record.head_oid === 'string' ? { head_oid: record.head_oid } : {}),
+                ...(typeof record.scenario === 'string' ? { scenario: record.scenario } : {}),
+                ...(typeof record.ts === 'string' ? { ts: record.ts } : {}),
             });
         }
         catch (error) {
@@ -306,13 +322,145 @@ function extractCensusParams(specRoot) {
 /** Git top-level of a directory (the census target repo), or undefined. */
 function gitRepoRoot(dir) {
     try {
-        return execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
+        return execFileSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     }
     catch {
         return undefined;
     }
 }
 /** Census caching + per-repo locking live in census.ts (runCensusCached, follow-up #3). */
+/** approvals.json artifact key of a pinned plan scenario. */
+const SCENARIO_ARTIFACT_PREFIX = 'scenario:';
+/** SHA-256 of a repo file's raw bytes, or undefined when it cannot be read. */
+function repoFileSha256(repoRoot, path) {
+    try {
+        return sha256Hex(readFileSync(join(repoRoot, path)));
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Scenario pins of a plan: approval-time digest (approvals.json) vs the file now. */
+function scenarioPinsFor(planText, repoRoot, approvals) {
+    return planScenarioPaths(planText).map((path) => {
+        const approved = approvals.filter((entry) => entry.artifact === `${SCENARIO_ARTIFACT_PREFIX}${path}`).pop()?.sha256;
+        const current = repoFileSha256(repoRoot, path);
+        return {
+            path,
+            ...(approved === undefined ? {} : { approvedSha256: approved }),
+            ...(current === undefined ? {} : { currentSha256: current }),
+        };
+    });
+}
+/** Submodule paths declared in the repo's .gitmodules (empty when none). */
+function submodulePathsOf(repoRoot) {
+    try {
+        return execFileSync('git', ['-C', repoRoot, 'config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'], { encoding: 'utf8' })
+            .split('\n')
+            .map((line) => line.trim().split(/\s+/)[1] ?? '')
+            .filter((path) => path !== '');
+    }
+    catch {
+        return [];
+    }
+}
+/** True when `ancestor` is `head` or one of its ancestors in repoRoot. */
+function isAncestorOid(repoRoot, ancestor, head) {
+    if (ancestor === head)
+        return true;
+    try {
+        execFileSync('git', ['-C', repoRoot, 'merge-base', '--is-ancestor', ancestor, head], { stdio: 'ignore' });
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * actor-run-stale host half: for every task with <file> paths, the last commit touching them
+ * (a path inside a submodule maps to its gitlink, which the two-repository protocol bumps after
+ * the submodule commit) and which actor-receipt head_oids descend from it. Receipts carry the
+ * monorepo HEAD, so ancestry is checked in the monorepo.
+ */
+function actorRunFreshnessFor(planText, repoRoot, receipts) {
+    const heads = [...new Set(receipts
+            .filter((receipt) => ['e2e', 'probe'].includes((receipt.kind ?? '').toLowerCase()))
+            .map((receipt) => receipt.head_oid?.trim() ?? '')
+            .filter((head) => head !== ''))];
+    if (!receipts.some((receipt) => ['e2e', 'probe'].includes((receipt.kind ?? '').toLowerCase())))
+        return undefined;
+    const submodules = submodulePathsOf(repoRoot);
+    const out = [];
+    for (const [task, files] of planTaskFiles(planText)) {
+        if (files.length === 0)
+            continue;
+        const tracked = [...new Set(files.map((file) => submodules.find((sub) => file === sub || file.startsWith(`${sub}/`)) ?? file))];
+        let last = '';
+        try {
+            last = execFileSync('git', ['-C', repoRoot, 'log', '-1', '--format=%H', '--', ...tracked], { encoding: 'utf8' }).trim();
+        }
+        catch {
+            last = '';
+        }
+        if (last === '') {
+            out.push({ task_id: task, fresh_heads: [] });
+            continue;
+        }
+        out.push({ task_id: task, last_change_oid: last, fresh_heads: heads.filter((head) => isAncestorOid(repoRoot, last, head)) });
+    }
+    return out;
+}
+/**
+ * program-link host half: read the program.xml a package spec names and report its package node
+ * (status, whether its <spec> points back at this spec, the statuses of its dependencies).
+ * Undefined when the spec names no program or cannot be parsed.
+ */
+function programLinkFor(specText, specAbsolutePath, repoRoot) {
+    let spec;
+    try {
+        spec = parseXmlLite(specText);
+    }
+    catch {
+        return undefined;
+    }
+    const text = (name) => (spec.children.find((child) => child.name === name)?.text ?? '').trim();
+    const programPath = text('program');
+    const packageId = text('package-id');
+    if (programPath === '' || packageId === '')
+        return undefined;
+    let program;
+    try {
+        program = parseXmlLite(readFileSync(isAbsolute(programPath) ? programPath : join(repoRoot, programPath), 'utf8'));
+    }
+    catch {
+        return { found: false };
+    }
+    const nodes = program.children.find((child) => child.name === 'packages')?.children ?? [];
+    const node = nodes.find((child) => child.name === packageId);
+    if (node === undefined)
+        return { found: true };
+    const field = (owner, name) => (owner.children.find((child) => child.name === name)?.text ?? '').trim();
+    const statusOf = new Map(nodes.map((child) => [child.name, field(child, 'status')]));
+    const depends = (node.children.find((child) => child.name === 'depends_on')?.children ?? [])
+        .filter((child) => child.name.startsWith('dep-P-'))
+        .map((child) => child.name.slice('dep-'.length))
+        .map((id) => ({ id, status: statusOf.get(id) ?? '' }));
+    let specPath = specAbsolutePath;
+    try {
+        specPath = realpathSync(specAbsolutePath);
+    }
+    catch {
+        // keep the unresolved path
+    }
+    const relative = specPath.startsWith(`${repoRoot}/`) ? specPath.slice(repoRoot.length + 1) : specPath;
+    const nodeSpec = field(node, 'spec').replace(/^\.\//, '');
+    // An archived spec moved after mark-applied; the node may still name the live path, so skip the comparison.
+    const archived = relative.includes('/archive/');
+    return {
+        found: true,
+        node: { status: field(node, 'status'), ...(archived ? {} : { specPathMatches: nodeSpec === relative }), depends },
+    };
+}
 /**
  * Recompute the census for a spec on the HOST and map it to lint options. The pure
  * engine never runs the census; it only compares these host-supplied values
@@ -352,9 +500,12 @@ async function recomputeCensusForSpec(specRoot, repoRoot, opts) {
         outputDigest: output.outputDigest,
         refReachable: true,
         specCensusSet,
+        submodulePaths: output.submodules,
         ...gating,
     };
 }
+/** Submodule hits printed per gitlink by spec_guard_census; the full list is in the output object. */
+const SUBMODULE_HITS_SHOWN = 20;
 /** `spec_guard_census`: the P1 host census tool (TS compiler API over a worktree). */
 function createCensusTool() {
     return {
@@ -370,6 +521,7 @@ function createCensusTool() {
                 deletedSymbols: { type: 'array', items: { type: 'string' }, description: 'Symbols being removed.' },
                 deletedPaths: { type: 'array', items: { type: 'string' }, description: 'Files being removed (host extracts their exports).' },
                 currentRef: { type: 'string', description: 'Optional current OID for stale-impact drift comparison.' },
+                includeSubmodules: { type: 'boolean', description: 'Default true: list gitlinks at the baseline and text-probe each populated submodule at its pinned OID. Submodule files are never in perScope (the census worktree does not populate them). false skips the probe and the output says gitlinks went unscanned.' },
             },
             required: ['repoRoot', 'baselineRef', 'scopeDir', 'deletedSymbols', 'deletedPaths'],
         },
@@ -385,6 +537,7 @@ function createCensusTool() {
                 scopeDir: raw.scopeDir,
                 ...(typeof raw.ownerScope === 'string' ? { ownerScope: raw.ownerScope } : {}),
                 ...(typeof raw.currentRef === 'string' ? { currentRef: raw.currentRef } : {}),
+                ...(typeof raw.includeSubmodules === 'boolean' ? { includeSubmodules: raw.includeSubmodules } : {}),
                 deletedSymbols: Array.isArray(raw.deletedSymbols) ? raw.deletedSymbols.filter((s) => typeof s === 'string') : [],
                 deletedPaths: Array.isArray(raw.deletedPaths) ? raw.deletedPaths.filter((s) => typeof s === 'string') : [],
             };
@@ -409,6 +562,21 @@ function createCensusTool() {
             }
             if (output.advisory.length > 0)
                 lines.push(`advisory (test/generated) edges: ${output.advisory.length}`);
+            for (const note of output.coverage ?? [])
+                lines.push(`coverage: ${note}`);
+            const withHits = (output.submoduleScan ?? []).filter((entry) => entry.hits.length > 0);
+            if (withHits.length > 0) {
+                lines.push('submodule text hits (grep-verified, NOT in perScope or outputDigest):');
+                for (const entry of withHits) {
+                    lines.push(`  ${entry.path}@${entry.oid.slice(0, 12)}:`);
+                    const shown = entry.hits.slice(0, SUBMODULE_HITS_SHOWN);
+                    for (const hit of shown)
+                        lines.push(`    ${hit.file}:${hit.line} ${hit.symbol}${hit.advisory ? ' (test/generated)' : ''}`);
+                    const hidden = entry.hits.length - shown.length;
+                    if (hidden > 0 || entry.truncated)
+                        lines.push(`    … ${hidden}${entry.truncated ? '+' : ''} more`);
+                }
+            }
             return lines.join('\n');
         },
     };
@@ -518,6 +686,180 @@ function createStaleImpactTool() {
     };
 }
 /** `spec_guard_amend_verify`: follow-up #2 — AMEND-GRANT delta auto-verification. */
+/** Read one package directory into its pipeline state (host I/O; the derivation is state.ts). */
+function readPackageState(dir, repoRoot) {
+    const read = (name) => {
+        try {
+            return readFileSync(join(dir, name), 'utf8');
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const specText = read('spec.xml');
+    const planText = read('plan.xml');
+    let approvals = [];
+    try {
+        approvals = parseApprovalsFile(read('approvals.json') ?? '').approvals;
+    }
+    catch {
+        approvals = [];
+    }
+    const recorded = (artifact) => approvals.filter((entry) => entry.artifact === artifact).pop()?.sha256;
+    const receiptsText = read('receipts.jsonl');
+    const programNodeStatus = specText === undefined ? undefined : programLinkFor(specText, join(dir, 'spec.xml'), repoRoot)?.node?.status;
+    const relative = dir.startsWith(`${repoRoot}/`) ? dir.slice(repoRoot.length + 1) : dir;
+    return computePackageState({
+        id: basename(dir),
+        path: `${relative}/`,
+        ...(specText === undefined ? {} : { specText, specSha256: sha256Hex(specText) }),
+        ...(planText === undefined ? {} : { planText, planSha256: sha256Hex(planText) }),
+        approved: { ...(recorded('spec.xml') === undefined ? {} : { spec: recorded('spec.xml') }), ...(recorded('plan.xml') === undefined ? {} : { plan: recorded('plan.xml') }) },
+        receipts: receiptsText === undefined ? [] : parseReceiptsJsonl(receiptsText).receipts,
+        ...(read('impact-addendum.xml') === undefined ? {} : { addendumText: read('impact-addendum.xml') }),
+        ...(programNodeStatus === undefined ? {} : { programNodeStatus }),
+    });
+}
+/**
+ * `spec_guard_state`: the vv pipeline state of one package, or of every in-flight package
+ * (spec or plan not applied) under .vvoc/specs/, rendered as the <vv_state> block vv-handoff
+ * embeds. Read-only: package artifacts plus `git rev-parse HEAD`.
+ */
+function createStateTool(ctx) {
+    return {
+        name: 'spec_guard_state',
+        description: 'Read-only vv pipeline state as a <vv_state> XML block for vv-handoff and vv-spec Phase 0: per package the spec/plan status and whether the approval digest still matches (approved|stale|unverified), tier, verify profile, program node, amendments, task progress derived from receipts.jsonl (plan task <status> is digest-pinned and never carries progress), the current wave, failing tasks, open addenda, planned scenarios not yet passed, and the last receipt. Without path: every in-flight package under .vvoc/specs/ (archive excluded). Reads package artifacts and git HEAD only; never runs lint, census or tests.',
+        parameters: {
+            type: 'object',
+            properties: {
+                path: { type: 'string', description: 'Optional package directory .vvoc/specs/<id>/ (archive paths allowed). Omit for all in-flight packages.' },
+            },
+        },
+        output: textOutput(),
+        async execute(args, exec) {
+            try {
+                const raw = args;
+                const cwd = baseCwdFor(ctx, exec);
+                const base = cwd ?? process.cwd();
+                const repoRoot = gitRepoRoot(base) ?? base;
+                let dirs;
+                const requested = typeof raw?.path === 'string' ? raw.path.trim() : '';
+                if (requested !== '') {
+                    const absolute = resolveToolPath(requested.replace(/\/(?:spec|plan)\.xml$/, ''), cwd);
+                    if (!existsSync(join(absolute, 'spec.xml')) && !existsSync(join(absolute, 'plan.xml')))
+                        return `[spec-guard] state: no spec.xml/plan.xml in ${absolute}`;
+                    dirs = [absolute];
+                }
+                else {
+                    const specsDir = join(repoRoot, '.vvoc', 'specs');
+                    dirs = existsSync(specsDir)
+                        ? readdirSync(specsDir).filter((name) => name !== 'archive').map((name) => join(specsDir, name))
+                            .filter((dir) => statSync(dir).isDirectory() && (existsSync(join(dir, 'spec.xml')) || existsSync(join(dir, 'plan.xml'))))
+                        : [];
+                }
+                const states = dirs.map((dir) => readPackageState(dir, repoRoot))
+                    .filter((state) => requested !== '' || state.specStatus !== 'applied' || (state.planStatus !== 'applied' && state.planStatus !== 'missing'));
+                let headOid;
+                try {
+                    headOid = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+                }
+                catch {
+                    headOid = undefined;
+                }
+                return renderVvState(states, { capturedAt: new Date().toISOString(), ...(headOid === undefined ? {} : { headOid }) });
+            }
+            catch (error) {
+                return `[spec-guard] state failed: ${error instanceof Error ? error.message : String(error)}`;
+            }
+        },
+    };
+}
+/** Read one package directory into its metrics (host I/O; the derivation is metrics.ts). */
+function readPackageMetrics(dir, archived) {
+    const read = (name) => {
+        try {
+            return readFileSync(join(dir, name), 'utf8');
+        }
+        catch {
+            return undefined;
+        }
+    };
+    let amendmentDirs = 0;
+    try {
+        amendmentDirs = readdirSync(join(dir, 'reviews')).filter((name) => /^amendment-\d+$/.test(name)).length;
+    }
+    catch {
+        amendmentDirs = 0;
+    }
+    const receiptsText = read('receipts.jsonl');
+    const optional = (key, value) => (value === undefined ? {} : { [key]: value });
+    return computePackageMetrics({
+        id: basename(dir),
+        archived,
+        receipts: receiptsText === undefined ? [] : parseReceiptsJsonl(receiptsText).receipts,
+        amendmentDirs,
+        ...optional('specText', read('spec.xml')),
+        ...optional('planText', read('plan.xml')),
+        ...optional('addendumText', read('impact-addendum.xml')),
+        ...optional('grantsText', read('reviews/grants.md')),
+    });
+}
+/**
+ * `spec_guard_metrics`: package metrics over the live and archived spec packages — red receipts by
+ * where they were caught, actor runs, addenda by authority, grants, amendments, and the census
+ * fan-out table that calibrates cross-scope-fanout. Read-only and recomputed on every call.
+ */
+function createMetricsTool(ctx) {
+    return {
+        name: 'spec_guard_metrics',
+        description: 'Read-only vv pipeline metrics from package artifacts: red receipts by where they were caught (e2e, probe, test, typecheck, lint, build, overlay, other), actor runs, impact addenda by authority, GRANT / AMEND-GRANT lines, spec amendments, execution span (first to last receipt, hours), and outcomes by census fan-out bucket (the evidence for calibrating cross-scope-fanout) and by tier. scope: all (default) | live | archive; path: one package instead; format: summary (default) | jsonl (one JSON object per package).',
+        parameters: {
+            type: 'object',
+            properties: {
+                scope: { type: 'string', enum: ['all', 'live', 'archive'], description: 'Which packages under .vvoc/specs/ to include. Default all.' },
+                path: { type: 'string', description: 'Optional single package directory; overrides scope.' },
+                format: { type: 'string', enum: ['summary', 'jsonl'], description: 'summary (default) or jsonl.' },
+            },
+        },
+        output: textOutput(),
+        async execute(args, exec) {
+            try {
+                const raw = args;
+                const cwd = baseCwdFor(ctx, exec);
+                const base = cwd ?? process.cwd();
+                const repoRoot = gitRepoRoot(base) ?? base;
+                const specsDir = join(repoRoot, '.vvoc', 'specs');
+                const packageDirs = (dir) => (existsSync(dir)
+                    ? readdirSync(dir).filter((name) => name !== 'archive').map((name) => join(dir, name))
+                        .filter((path) => statSync(path).isDirectory() && (existsSync(join(path, 'spec.xml')) || existsSync(join(path, 'plan.xml'))))
+                        .sort()
+                    : []);
+                const requested = typeof raw?.path === 'string' ? raw.path.trim() : '';
+                let entries;
+                if (requested !== '') {
+                    const absolute = resolveToolPath(requested.replace(/\/(?:spec|plan)\.xml$/, ''), cwd);
+                    if (!existsSync(join(absolute, 'spec.xml')) && !existsSync(join(absolute, 'plan.xml')))
+                        return `[spec-guard] metrics: no spec.xml/plan.xml in ${absolute}`;
+                    entries = [{ dir: absolute, archived: absolute.includes('/archive/') }];
+                }
+                else {
+                    const scope = raw?.scope === 'live' || raw?.scope === 'archive' ? raw.scope : 'all';
+                    entries = [
+                        ...(scope === 'archive' ? [] : packageDirs(specsDir).map((dir) => ({ dir, archived: false }))),
+                        ...(scope === 'live' ? [] : packageDirs(join(specsDir, 'archive')).map((dir) => ({ dir, archived: true }))),
+                    ];
+                }
+                const metrics = entries.map((entry) => readPackageMetrics(entry.dir, entry.archived));
+                if (raw?.format === 'jsonl')
+                    return metrics.map((entry) => JSON.stringify(entry)).join('\n');
+                return renderMetrics(metrics, summarizeMetrics(metrics));
+            }
+            catch (error) {
+                return `[spec-guard] metrics failed: ${error instanceof Error ? error.message : String(error)}`;
+            }
+        },
+    };
+}
 function createAmendVerifyTool() {
     return {
         name: 'spec_guard_amend_verify',
@@ -562,20 +904,38 @@ function createAmendVerifyTool() {
 function createGraceTool() {
     return {
         name: 'spec_guard_grace',
-        description: 'GRACE→инварианты: превращает GRACE из документации в верифицируемый элемент. Режим check: читает файл, проверяет MODULE_MAP↔exports (spec: "MUST match") и import-ban инварианты ("NEVER imports from X") против реального кода, классифицирует остальные инварианты как behavioral (требуют исполняемой проверки). Режим at-risk: по repoRoot+scopeDir+changedSymbols находит инварианты, упоминающие изменяемые символы — surface их как requiring verification. Поведенческие инварианты не проверяются текстом — они обязаны стать тестами/e2e.',
+        description: 'GRACE→инварианты: превращает GRACE из документации в верифицируемый элемент. Режим check: читает файл, проверяет MODULE_MAP↔public surface (TS API или file-level fallback) и import-ban инварианты против реального кода, классифицирует остальные как behavioral. Режим at-risk: по repoRoot+scopeDir+changedSymbols находит инварианты, упоминающие изменяемые символы. Режим audit: структурный аудит пакета по ВСЕМ машинно-проверяемым обещаниям GRACE-спеки (unpaired-marker, module-map-drift, module-map-missing, complexity-blocks, complexity-missing, use-case-shape, invariant-multi-rule) с baseline-ratchet: существующий долг не валит, НОВОЕ нарушение валит. Режим accept: записывает текущий долг в baseline (явный акт, только по команде).',
         parameters: {
             type: 'object',
             properties: {
                 path: { type: 'string', description: 'Source file to check (mode check).' },
-                repoRoot: { type: 'string', description: 'Repo root (mode at-risk).' },
-                scopeDir: { type: 'string', description: 'Package dir to scan (mode at-risk).' },
+                repoRoot: { type: 'string', description: 'Repo root (all scoped modes).' },
+                scopeDir: { type: 'string', description: 'Package dir to scan (modes at-risk and audit).' },
                 changedSymbols: { type: 'array', items: { type: 'string' }, description: 'Symbols being changed (mode at-risk).' },
+                mode: { type: 'string', enum: ['check', 'at-risk', 'audit', 'accept', 'normalize'], description: 'Explicit mode; inferred from the arguments when omitted.' },
+                apply: { type: 'boolean', description: 'Mode normalize: write the rewrite (default false = dry-run).' },
+                baselinePath: { type: 'string', description: 'Baseline file for audit (default .vvoc/grace-baseline.json under repoRoot).' },
             },
             required: [],
         },
         output: textOutput(),
         async execute(args) {
             const raw = args;
+            const explicitMode = typeof raw?.mode === 'string' ? raw.mode : undefined;
+            // mode normalize: rewrite legacy GRACE headers into the canonical dialect (markers only).
+            if (explicitMode === 'normalize') {
+                if (typeof raw?.repoRoot !== 'string' || typeof raw?.scopeDir !== 'string') {
+                    return '[grace] repoRoot and scopeDir are required for normalize';
+                }
+                return runGraceNormalize(raw.repoRoot, raw.scopeDir, raw.apply === true);
+            }
+            // mode audit / accept: structural audit of a whole scope with baseline-ratchet.
+            if (explicitMode === 'audit' || explicitMode === 'accept') {
+                if (typeof raw?.repoRoot !== 'string' || typeof raw?.scopeDir !== 'string') {
+                    return '[grace] repoRoot and scopeDir are required for audit/accept';
+                }
+                return runGraceAudit(raw.repoRoot, raw.scopeDir, explicitMode, typeof raw.baselinePath === 'string' ? raw.baselinePath : undefined);
+            }
             // mode check: a single file
             if (typeof raw?.path === 'string') {
                 const absolute = resolveToolPath(raw.path, undefined);
@@ -613,7 +973,7 @@ function createGraceTool() {
                         const st = statSync(full);
                         if (st.isDirectory())
                             walk(full);
-                        else if (/\.(ts|tsx)$/.test(entry) && !/\.test\.|\.spec\.|__tests__/.test(full)) {
+                        else if (/\.(ts|tsx|vue)$/.test(entry) && !/\.test\.|\.spec\.|__tests__/.test(full)) {
                             files.push({ path: full.slice(repoRoot.length + 1), text: readFileSync(full, 'utf8') });
                         }
                     }
@@ -632,6 +992,176 @@ function createGraceTool() {
             return '[grace] provide path (mode check) or repoRoot+scopeDir+changedSymbols (mode at-risk)';
         },
     };
+}
+/**
+ * `spec_guard_grace` mode=normalize: rewrite legacy GRACE headers into the canonical dialect.
+ *
+ * Dry-run by default; only `apply=true` writes. TWO hard guards before any write, because this
+ * edits source files that agents depend on:
+ *  - the rewrite must be idempotent (a second pass changes nothing), otherwise it would keep
+ *    appending markers;
+ *  - the parsed content (purpose, map entries, invariant count) must be IDENTICAL before and
+ *    after, so markers are the only thing that moves. A file whose content would change is
+ *    reported as skipped, never written.
+ */
+function runGraceNormalize(repoRoot, scopeDir, apply) {
+    const root = resolvePath(repoRoot, scopeDir);
+    if (!existsSync(root))
+        return `[grace] scopeDir not found: ${root}`;
+    const targets = [];
+    const skipped = [];
+    const walk = (dir) => {
+        for (const entry of readdirSync(dir)) {
+            if (entry === 'node_modules' || entry === 'dist' || entry.startsWith('.git'))
+                continue;
+            const full = join(dir, entry);
+            const st = statSync(full);
+            if (st.isDirectory()) {
+                walk(full);
+                continue;
+            }
+            if (!/\.(ts|tsx|vue)$/.test(entry))
+                continue;
+            const text = readFileSync(full, 'utf8');
+            if (!isLegacyGraceDialect(text))
+                continue;
+            const relative = full.slice(resolvePath(repoRoot).length + 1).split(pathSep).join('/');
+            const normalized = normalizeLegacyGraceHeader(text);
+            if (!normalized.changed) {
+                skipped.push({ relative, reason: 'no section header recognized' });
+                continue;
+            }
+            if (normalizeLegacyGraceHeader(normalized.text).changed) {
+                skipped.push({ relative, reason: 'not idempotent — would keep appending markers' });
+                continue;
+            }
+            const before = parseGrace(text);
+            const after = parseGrace(normalized.text);
+            // Content must not be LOST. Enrichment is allowed and expected: ending a legacy section at
+            // the right place can bring a trailing entry (e.g. a COMPUTED name after the map) back into
+            // the parsed set. A DROP is what would mean the rewrite ate something.
+            const identical = before.purpose === after.purpose &&
+                before.depends === after.depends &&
+                after.invariants.length >= before.invariants.length &&
+                before.moduleMap.every((name) => after.moduleMap.includes(name));
+            if (!identical) {
+                skipped.push({ relative, reason: 'parsed content would be lost — refusing to write' });
+                continue;
+            }
+            targets.push({ absolute: full, relative, before: text, after: normalized.text });
+        }
+    };
+    walk(root);
+    if (apply) {
+        for (const target of targets)
+            writeFileSync(target.absolute, target.after, 'utf8');
+    }
+    const added = targets.reduce((sum, target) => sum + (target.after.split('\n').length - target.before.split('\n').length), 0);
+    const lines = [
+        `spec-guard grace normalize: ${scopeDir} (${apply ? 'APPLIED' : 'dry-run — pass apply=true to write'})`,
+        `legacy files to normalize: ${targets.length}; skipped: ${skipped.length}; marker lines added: ${added}`,
+    ];
+    for (const target of targets.slice(0, 30))
+        lines.push(`  ${apply ? 'rewrote' : 'would rewrite'} ${target.relative}`);
+    if (targets.length > 30)
+        lines.push(`  ... and ${targets.length - 30} more`);
+    for (const skip of skipped.slice(0, 10))
+        lines.push(`  SKIP ${skip.relative}: ${skip.reason}`);
+    if (!apply && targets.length > 0)
+        lines.push('Re-run with apply=true to write. Content is verified identical before and after.');
+    return lines.join('\n');
+}
+/**
+ * `spec_guard_grace` audit/accept: walk a scope, audit every GRACE file, and gate on
+ * REGRESSIONS against the recorded baseline.
+ *
+ * The corpus carries thousands of pre-existing violations (255 unpaired markers, 258 missing
+ * complexity scores, 346 non-AAG use cases, ...). Failing on all of them would make the gate
+ * unusable and it would be disabled, so existing debt is recorded once via `accept` and only
+ * NEW violations fail from then on. Pruning is automatic: fixed debt disappears from the
+ * baseline, so it cannot silently return.
+ */
+function runGraceAudit(repoRoot, scopeDir, mode, baselineOverride) {
+    const root = resolvePath(repoRoot, scopeDir);
+    if (!existsSync(root))
+        return `[grace] scopeDir not found: ${root}`;
+    const baselinePath = baselineOverride !== undefined ? resolvePath(repoRoot, baselineOverride) : join(repoRoot, '.vvoc', 'grace-baseline.json');
+    const results = [];
+    const walk = (dir) => {
+        for (const entry of readdirSync(dir)) {
+            if (entry === 'node_modules' || entry === 'dist' || entry.startsWith('.git'))
+                continue;
+            const full = join(dir, entry);
+            const st = statSync(full);
+            if (st.isDirectory())
+                walk(full);
+            else if (/\.(ts|tsx|vue)$/.test(entry)) {
+                const relative = full.slice(resolvePath(repoRoot).length + 1).split(pathSep).join('/');
+                results.push(auditGraceFile(relative, readFileSync(full, 'utf8')));
+            }
+        }
+    };
+    walk(root);
+    const graced = results.filter((result) => result.hasGrace);
+    const counts = {};
+    const filesByRule = {};
+    for (const result of graced) {
+        for (const [rule, count] of Object.entries(result.counts)) {
+            counts[rule] = (counts[rule] ?? 0) + count;
+            filesByRule[rule] = (filesByRule[rule] ?? 0) + 1;
+        }
+    }
+    if (mode === 'accept') {
+        const baseline = graceBaselineFromAudits(graced);
+        mkdirSync(dirname(baselinePath), { recursive: true });
+        writeFileSync(baselinePath, serializeGraceBaseline(baseline), 'utf8');
+        const total = Object.values(counts).reduce((sum, value) => sum + value, 0);
+        return [
+            `spec-guard grace accept: recorded existing debt in ${baselinePath}`,
+            `graced files: ${graced.length}; accepted findings: ${total} in ${Object.keys(baseline.files).length} files`,
+            ...Object.entries(counts).sort().map(([rule, count]) => `  ${rule}: ${count} (${filesByRule[rule]} files)`),
+        ].join('\n');
+    }
+    let baseline = { version: GRACE_BASELINE_VERSION, files: {} };
+    let staleBaselineVersion = false;
+    if (existsSync(baselinePath)) {
+        baseline = parseGraceBaseline(readFileSync(baselinePath, 'utf8'));
+        // A v1 baseline carries keys from the prose-detecting detector and from the collapsed
+        // complexity keys; matching them against v2 findings would be a silent lie either way.
+        if (baseline.version !== GRACE_BASELINE_VERSION) {
+            staleBaselineVersion = true;
+            baseline = { version: GRACE_BASELINE_VERSION, files: {} };
+        }
+    }
+    const regressions = [];
+    let accepted = 0;
+    let pruned = { version: GRACE_BASELINE_VERSION, files: { ...baseline.files } };
+    for (const result of graced) {
+        const split = applyGraceBaseline(result, pruned, result.path);
+        for (const finding of split.regressions)
+            regressions.push({ path: result.path, rule: finding.rule, message: finding.message });
+        accepted += split.accepted.length;
+        pruned = split.baseline;
+    }
+    const lines = [
+        `spec-guard grace audit: ${scopeDir}`,
+        `graced files: ${graced.length}; accepted debt: ${accepted}; REGRESSIONS: ${regressions.length}`,
+    ];
+    for (const [rule, count] of Object.entries(counts).sort())
+        lines.push(`  ${rule}: ${count} (${filesByRule[rule]} files)`);
+    if (staleBaselineVersion) {
+        lines.push(`baseline: v1 format at ${baselinePath} is INVALID for this detector (format v${GRACE_BASELINE_VERSION}); run mode=accept once to record the current debt`);
+    }
+    else if (baselinePath !== undefined && Object.keys(baseline.files).length === 0 && accepted === 0) {
+        lines.push('baseline: none recorded — every finding counts as a regression until `mode=accept` runs once');
+    }
+    for (const regression of regressions.slice(0, 40))
+        lines.push(`  REGRESSION [${regression.rule}] ${regression.path}: ${regression.message}`);
+    if (regressions.length > 40)
+        lines.push(`  ... and ${regressions.length - 40} more`);
+    if (regressions.length === 0)
+        lines.push('VERDICT: no GRACE regressions (existing debt is baselined, not ignored)');
+    return lines.join('\n');
 }
 function formatGraceCheck(path, result, factual = false) {
     const lines = [`spec-guard grace check: ${path}`];
@@ -762,12 +1292,15 @@ function createLintTool(ctx, verdictMaxChars, gating) {
             const packagePath = isFile ? dirname(requestPath) : requestPath;
             // §K: the sidecar is a host-side read; the engine only sees parsed entries.
             let approvalEntries = [];
+            let supersededEntries = [];
             let approvalSidecarPresent = false;
             try {
                 const sidecarText = await readArtifact(fs, packageSidecarPath(packagePath, 'approvals.json'), cwd, exec?.signal);
                 approvalSidecarPresent = true;
                 try {
-                    approvalEntries = parseApprovals(sidecarText);
+                    const sidecar = parseApprovalsFile(sidecarText);
+                    approvalEntries = sidecar.approvals;
+                    supersededEntries = sidecar.superseded;
                 }
                 catch {
                     // Corrupt sidecar: behave like a pre-§K package (approval-unverified
@@ -804,16 +1337,34 @@ function createLintTool(ctx, verdictMaxChars, gating) {
             // P1: the HOST recomputes the census for the spec (host/engine split). The
             // pure engine only compares these values; it never runs the census itself.
             let censusData;
+            let tierPolicy;
+            const repoRoot = gitRepoRoot(resolveToolPath(packagePath, cwd));
             if (specText !== undefined) {
                 try {
                     const specRoot = parseXmlLite(specText);
-                    const repoRoot = gitRepoRoot(resolveToolPath(packagePath, cwd));
                     if (repoRoot !== undefined)
                         censusData = await recomputeCensusForSpec(specRoot, repoRoot, gating);
                 }
                 catch {
                     // spec unparsable: lintSpec reports it; census-dependent rules degrade.
                 }
+            }
+            // tier-floor / verify-profile: the repo overlay is the single source of the path
+            // signals; without it (or with an unparsable section) those checks stay silent.
+            if (repoRoot !== undefined) {
+                try {
+                    tierPolicy = parseRepoTierPolicy(await readArtifact(fs, join(repoRoot, gating.overlayPath), cwd, exec?.signal));
+                }
+                catch {
+                    tierPolicy = undefined;
+                    lines.push(`[spec-guard] no tier policy: ${gating.overlayPath} unreadable or its <tier-signals> unparsable (tier-floor unchecked)`);
+                }
+            }
+            // lesson-ref / lesson-unreferenced / lesson-carry: the repo lessons index, with file existence.
+            let lessonIndex;
+            if (repoRoot !== undefined && existsSync(join(repoRoot, '.vvoc/lessons/index.xml'))) {
+                lessonIndex = parseLessonIndex(readFileSync(join(repoRoot, '.vvoc/lessons/index.xml'), 'utf8'))
+                    .map((entry) => ({ ...entry, exists: entry.path !== '' && existsSync(isAbsolute(entry.path) ? entry.path : join(repoRoot, entry.path)) }));
             }
             for (const file of files) {
                 let text;
@@ -825,6 +1376,11 @@ function createLintTool(ctx, verdictMaxChars, gating) {
                     continue;
                 }
                 const approvalEntry = approvalEntries.filter((entry) => entry.artifact === file.name).pop();
+                // Scenario pins and actor-run freshness are host reads (files, git) for plan.xml only.
+                const scenarioPins = file.name === 'plan.xml' && repoRoot !== undefined ? scenarioPinsFor(text, repoRoot, approvalEntries) : undefined;
+                const actorRunFreshness = file.name === 'plan.xml' && repoRoot !== undefined ? actorRunFreshnessFor(text, repoRoot, receipts) : undefined;
+                const supersededSpecDigests = file.name === 'spec.xml' ? supersededEntries.filter((entry) => entry.artifact === 'spec.xml').map((entry) => entry.sha256) : [];
+                const programLink = file.name === 'spec.xml' && repoRoot !== undefined ? programLinkFor(text, resolveToolPath(file.path, cwd), repoRoot) : undefined;
                 const lintOptions = {
                     ...(specText === undefined ? {} : { specText }),
                     ...(approvalEntry === undefined ? {} : { approval: { sha256: approvalEntry.sha256 } }),
@@ -832,6 +1388,12 @@ function createLintTool(ctx, verdictMaxChars, gating) {
                     approvalSidecarPresent,
                     receipts,
                     ...(censusData === undefined ? {} : { census: censusData }),
+                    ...(tierPolicy === undefined ? {} : { tierPolicy }),
+                    ...(scenarioPins === undefined ? {} : { scenarioPins }),
+                    ...(actorRunFreshness === undefined ? {} : { actorRunFreshness }),
+                    ...(supersededSpecDigests.length === 0 ? {} : { supersededSpecDigests }),
+                    ...(programLink === undefined ? {} : { programLink }),
+                    ...(lessonIndex === undefined ? {} : { lessonIndex }),
                 };
                 const verdict = lintFile(file.name, text, lintOptions);
                 if (file.name === 'plan.xml' && receiptWarnings.length > 0)
@@ -864,7 +1426,9 @@ function createLintTool(ctx, verdictMaxChars, gating) {
                 // invariant→property-test read-side: pending invariant obligations block plan-close.
                 try {
                     const invPath = packageSidecarPath(packagePath, 'invariant-verification.xml');
-                    const invVerdict = lintInvariantVerification(await readArtifact(fs, invPath, cwd, exec?.signal));
+                    const invVerdict = lintInvariantVerification(await readArtifact(fs, invPath, cwd, exec?.signal), {
+                        maxBlocking: gating.maxBlockingObligations,
+                    });
                     if (invVerdict.errors.length > 0 || invVerdict.warnings.length > 0) {
                         lines.push(`${invPath}: ${verdictLine(invVerdict, verdictMaxChars)}`);
                         for (const finding of invVerdict.errors.slice(0, 8))
@@ -889,7 +1453,7 @@ function createLintTool(ctx, verdictMaxChars, gating) {
 function createApproveTool(ctx) {
     return {
         name: 'spec_guard_approve',
-        description: '§K digest-одобрение: хост сам считает SHA-256 сырых байтов approved-артефакта и пишет/обновляет запись в <package>/approvals.json ({approvals:[{artifact,sha256,status_at_approval,approved_at}]}, последняя запись на артефакт побеждает). Принимает spec.xml/plan.xml или директорию пакета (тогда одобряются оба существующих артефакта). Если top-level status не approved — типизированный отказ "status must be approved, found X" и НИЧЕГО не пишется. Возвращает артефакт, полный sha256 и путь sidecar.',
+        description: '§K digest-одобрение: хост сам считает SHA-256 сырых байтов approved-артефакта и пишет/обновляет запись в <package>/approvals.json ({approvals:[{artifact,sha256,status_at_approval,approved_at}]}, последняя запись на артефакт побеждает). Принимает spec.xml/plan.xml или директорию пакета (тогда одобряются оба существующих артефакта). Одобрение plan.xml также пинит sha256 каждого файла <verification><scenario> как запись scenario:<path>; если такого файла нет — отказ для plan.xml. Если top-level status не approved — типизированный отказ "status must be approved, found X" и НИЧЕГО не пишется. Возвращает артефакт, полный sha256 и путь sidecar.',
         parameters: {
             type: 'object',
             properties: {
@@ -934,9 +1498,12 @@ function createApproveTool(ctx) {
                 const sidecarPath = join(packageDir, 'approvals.json');
                 const notices = [];
                 let approvals = [];
+                let superseded = [];
                 if (existsSync(sidecarPath)) {
                     try {
-                        approvals = parseApprovals(readFileSync(sidecarPath, 'utf8'));
+                        const sidecar = parseApprovalsFile(readFileSync(sidecarPath, 'utf8'));
+                        approvals = sidecar.approvals;
+                        superseded = sidecar.superseded;
                     }
                     catch (error) {
                         // Tolerate a corrupt sidecar: start fresh, but say so in the result.
@@ -968,14 +1535,48 @@ function createApproveTool(ctx) {
                         lines.push(`${artifact.name}: REFUSED (status must be approved, found ${status ?? 'missing'})`);
                         continue;
                     }
+                    // A plan pins its actor scenarios with it: the architect approves them together, and
+                    // a later edit is scenario-stale-approval. A named scenario that does not exist yet
+                    // refuses the plan (vv-plan writes scenarios before approval).
+                    let scenarioPins = [];
+                    if (artifact.name === 'plan.xml') {
+                        const scenarioPaths = planScenarioPaths(buffer.toString('utf8'));
+                        const scenarioRoot = gitRepoRoot(packageDir);
+                        if (scenarioPaths.length > 0 && scenarioRoot === undefined) {
+                            lines.push(`${artifact.name}: REFUSED (${scenarioPaths.length} scenario(s) named but the package is not in a git repository, so they cannot be pinned)`);
+                            continue;
+                        }
+                        if (scenarioRoot !== undefined) {
+                            const pinned = scenarioPaths.map((path) => ({ path, sha256: repoFileSha256(scenarioRoot, path) }));
+                            const missing = pinned.filter((pin) => pin.sha256 === undefined).map((pin) => pin.path);
+                            if (missing.length > 0) {
+                                lines.push(`${artifact.name}: REFUSED (scenario file(s) missing, write them before approval: ${missing.join(', ')})`);
+                                continue;
+                            }
+                            scenarioPins = pinned.map((pin) => ({ path: pin.path, sha256: pin.sha256 ?? '' }));
+                        }
+                    }
                     const sha256 = sha256Hex(buffer);
+                    // Amendment gate: re-approving CHANGED spec bytes needs an AMD-NNN that names the
+                    // replaced approved digest as spec-before; the replaced entry moves to `superseded`.
+                    const prior = approvals.filter((entry) => entry.artifact === artifact.name).pop();
+                    if (artifact.name === 'spec.xml' && prior !== undefined && prior.sha256.toLowerCase() !== sha256) {
+                        const priorSha = prior.sha256.toLowerCase();
+                        const recorded = (root.children.find((child) => child.name === 'amendments')?.children ?? [])
+                            .some((amd) => (amd.children.find((child) => child.name === 'spec-before')?.text ?? '').trim().toLowerCase().replace(/^sha256:/, '') === priorSha);
+                        if (!recorded) {
+                            lines.push(`${artifact.name}: REFUSED (amendment unrecorded: the approved spec ${priorSha.slice(0, 12)} is being replaced; add <amendments><AMD-NNN> with <spec-before>${priorSha}</spec-before> per vv-spec references/amendment.md)`);
+                            continue;
+                        }
+                        superseded = [...superseded.filter((entry) => !(entry.artifact === artifact.name && entry.sha256 === prior.sha256)), prior];
+                    }
                     // Pin the approval-time commit OID so the P4 commit gate has a defined diff
                     // window (feedback: baselineRef was not pinned by any artifact).
                     let baselineOid;
                     const approvalRepoRoot = gitRepoRoot(packageDir);
                     if (approvalRepoRoot !== undefined) {
                         try {
-                            baselineOid = execFileSync('git', ['-C', approvalRepoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+                            baselineOid = execFileSync('git', ['-C', approvalRepoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
                         }
                         catch {
                             baselineOid = undefined;
@@ -988,8 +1589,23 @@ function createApproveTool(ctx) {
                         approved_at: new Date().toISOString(),
                         ...(baselineOid === undefined ? {} : { baseline_oid: baselineOid }),
                     });
+                    if (artifact.name === 'plan.xml') {
+                        // The plan's current scenario set replaces any earlier pins.
+                        approvals = approvals.filter((entry) => !entry.artifact.startsWith(SCENARIO_ARTIFACT_PREFIX));
+                        for (const pin of scenarioPins) {
+                            approvals = upsertApproval(approvals, {
+                                artifact: `${SCENARIO_ARTIFACT_PREFIX}${pin.path}`,
+                                sha256: pin.sha256,
+                                status_at_approval: 'approved',
+                                approved_at: new Date().toISOString(),
+                                ...(baselineOid === undefined ? {} : { baseline_oid: baselineOid }),
+                            });
+                        }
+                    }
                     approvedCount += 1;
                     lines.push(`${artifact.name}: digest recorded`);
+                    if (artifact.name === 'plan.xml')
+                        lines.push(`  scenarios pinned: ${scenarioPins.length}${scenarioPins.length > 0 ? ` (${scenarioPins.map((pin) => pin.path).join(', ')})` : ''}`);
                     lines.push(`  sha256: ${sha256}`);
                     if (baselineOid !== undefined)
                         lines.push(`  baseline_oid: ${baselineOid}`);
@@ -999,7 +1615,7 @@ function createApproveTool(ctx) {
                     lines.push('approvals.json not modified');
                     return [...notices, ...lines].join('\n');
                 }
-                writeFileSync(sidecarPath, `${JSON.stringify({ approvals }, null, 2)}\n`);
+                writeFileSync(sidecarPath, `${JSON.stringify(superseded.length > 0 ? { approvals, superseded } : { approvals }, null, 2)}\n`);
                 return [...notices, ...lines].join('\n');
             }
             catch (error) {
@@ -1109,6 +1725,10 @@ function applyBody(ctx, config, marker, writeMarker) {
             fanoutMode: config.crossScopeFanoutMode ?? 'error',
             fanoutThreshold: config.crossScopeFanoutThreshold ?? 3,
             cascadeThreshold: config.cascadeConcentrationThreshold ?? 5,
+            overlayPath: config.overlayPath ?? '.dsh/overlays/repo-runtime.md',
+            ...(config.maxBlockingInvariantObligations === undefined
+                ? {}
+                : { maxBlockingObligations: config.maxBlockingInvariantObligations }),
         }));
     if (config.approveTool !== false)
         definitions.push(createApproveTool(ctx));
@@ -1126,6 +1746,10 @@ function applyBody(ctx, config, marker, writeMarker) {
         definitions.push(createGraceTool());
     if (config.invariantTestsTool !== false)
         definitions.push(createInvariantTestsTool());
+    if (config.stateTool !== false)
+        definitions.push(createStateTool(ctx));
+    if (config.metricsTool !== false)
+        definitions.push(createMetricsTool(ctx));
     if (definitions.length === 0)
         return;
     const registerDefinitions = (tools) => {

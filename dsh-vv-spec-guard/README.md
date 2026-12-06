@@ -9,7 +9,9 @@
   - **§L**: для applied-плана (или при `checkReceipts: true`) требует по receipts-записи с `exit_code: 0` на каждую verification-команду — error `receipt-missing` / `receipt-failed`.
 - **§N risk-классификатор** (`classifyPlanRisk`, `lib/lint.js`): по сырому тексту plan.xml выдаёт `standard | mandatory` + причины; хост печатает строку `risk: standard` или `risk: mandatory (<category>: <evidence>)` после вердикта plan.xml.
 - **Тул `spec_guard_lint`** для модели: путь к `spec.xml`/`plan.xml` или к пакету `.vvoc/specs/YYYY-MM-DD-<slug>/` — вердикт (для plan.xml подхватывается sibling spec.xml, sidecar-файлы пакета читаются хостом). Путь можно давать абсолютным или относительным: относительный разрешается от текущего рабочего каталога сессии (`fs.resolve(path, { cwd })`).
-- **Тул `spec_guard_approve`** (§K): хост сам считает SHA-256 сырых байтов approved-артефакта и пишет запись в `<package>/approvals.json`. Принимает файл или директорию пакета (тогда одобряются оба существующих артефакта).
+- **Тул `spec_guard_approve`** (§K): хост сам считает SHA-256 сырых байтов approved-артефакта и пишет запись в `<package>/approvals.json`. Принимает файл или директорию пакета (тогда одобряются оба существующих артефакта). При одобрении plan.xml пинит digest каждого `<verification><scenario>` (`scenario:<path>`; отсутствующий файл сценария — отказ). Переодобрение изменённой spec.xml требует `<amendments><AMD-NNN>` с `<spec-before>` = прежний digest (иначе отказ), прежняя запись уходит в `superseded`.
+- **Тул `spec_guard_state`**: read-only состояние vv-пайплайна блоком `<vv_state>` для vv-handoff и Phase 0 vv-spec — статусы spec/plan и актуальность digest, tier, профиль, узел программы, число поправок, прогресс задач по receipts (статус задач в plan.xml закреплён digest-ом и прогресс не несёт), текущая волна, падающие задачи, открытые addenda, непройденные сценарии. Без `path` — все незавершённые пакеты `.vvoc/specs/` (без archive).
+- **Тул `spec_guard_metrics`**: read-only метрики по пакетам `.vvoc/specs/` и `archive/` — красные receipts по месту поимки (e2e, probe, test, typecheck, lint, build, overlay, other), actor-прогоны, impact-addenda по authority, строки GRANT / AMEND-GRANT, поправки спеки, длительность исполнения (от первого до последнего receipt), и сводки по tier и по census fan-out (`consumer-scopes`) — данные для калибровки `crossScopeFanoutThreshold` вместо догадки. Красный receipt — не обязательно дефект (окружение, опечатка в команде), поэтому счёт ведётся «где поймано», а не «сколько багов». `scope: all | live | archive`, `path` — один пакет, `format: summary | jsonl`.
 - **Тул `spec_guard_evidence`** (§M): побайтовая проверка evidence anchor (`path`, `start_line`, `end_line`, `excerpt`) с вердиктами `MATCH | MISMATCH | OUT_OF_RANGE | UNREADABLE` и `anchor_digest`.
 - **Лог-вердикты** при наблюдении spec-файлов через `fs/observed` (событие уведомительное: результат тула оно менять не может, поэтому явные тулы — основной канал).
 
@@ -17,7 +19,7 @@
 
 ### `approvals.json` (§K)
 
-Пишется только хост-тулом `spec_guard_approve`; последняя запись на артефакт побеждает (история других артефактов сохраняется):
+Пишется только хост-тулом `spec_guard_approve`; последняя запись на артефакт побеждает (история других артефактов сохраняется). Записи `scenario:<path>` — пины сценариев плана; массив `superseded` — одобренные digest-ы spec.xml, заменённые поправкой (вход правила `amendment-unrecorded`):
 
 ```json
 {
@@ -90,6 +92,8 @@ risk: standard
       probeTool: true       # spec_guard_lint
       approveTool: true     # spec_guard_approve (§K)
       evidenceTool: true    # spec_guard_evidence (§M)
+      stateTool: true       # spec_guard_state (vv_state для handoff)
+      metricsTool: true     # spec_guard_metrics (метрики пакетов, калибровка порогов)
       verdictMaxChars: 200  # cap одной лог-строки вердикта
 ```
 
