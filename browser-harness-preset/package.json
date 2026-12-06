@@ -1,0 +1,16 @@
+{
+  "name": "dsh-browser-harness-preset",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Agent preset `browser-harness`: browser subagents on the browser-harness MCP server (browser-use), no shell and no file tools.",
+  "files": [
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

@@ -26,6 +26,8 @@
 | --- | --- |
 | `agent-presets` | Бандл с тремя пользовательскими агент-пресетами: `vv-controller` (порт [vv-opencode](https://github.com/osovv/vv-opencode) — spec → plan → execute с review-гейтами, скиллы `vv-spec`/`vv-plan`/`vv-execute`/`vv-review`/`vv-reflect`/`vv-handoff`, `.vvoc`-артефакты), `cursor/vv-controller` (тот же цикл на моделях Cursor через плагин [cursor-to-dsh](https://github.com/lukeinx/cursor-to-dsh); маршруты — `model.presets` в workspace-policy) и `standard-browser` (штатный `standard` + браузерные субагенты через `subagent_browser`), плюс служебные дочерние пресеты `vv-worker` / `cursor/vv-worker` / `browser-subagent` для их субагентов. Hive-волна 2026-11: скиллы несут контракты из [hive](https://github.com/ivankuznetsov/hive) — двухосевая классификация находок (severity × decision authority), evidence anchors с байт-сверкой, бюджеты конвергенции ревью + reason codes + grants, статус-конверт и headless-контракт субагентов, stale-artifact rule, retry-fingerprints, nonce-обёртки untrusted-контента, adversarial-линза + coverage ledger, split reviser/verifier, triage bias с decision dossiers, digest-bound одобрения, verification receipts, pre-commit diff guardrail (норматив: `hive-research/vv-contract-vocabulary.md`, разбор: `hive-research/hive-practices-analysis.md`). |
 
+| `browser-harness-preset` | Бандл с одним пресетом `browser-harness` для **субагентов** других агентов. Весь инструментарий ребёнка — MCP-сервер [browser-harness](https://github.com/browser-use/browser-harness) (движок [browser-use](https://github.com/browser-use/browser-use)): 29 тулов `mcp__browser_harness__browser_*` над вашим обычным Chrome, плюс персона-контракт, `time-context`, `send_message` родителю и компакция. Ни `bash`, ни `fs`, ни web-тулов — файлы ребёнку нечем редактировать. Строка `@deepseek-ai/dsh-mcp-client` монтируется agent-scoped внутри пресета (как `mcp-linear` в `standard-linear`), а не host-global, поэтому остальные агенты не платят за 29 схем. Выбирается родителем через `agentPreset: browser-harness`; модель ребёнка должна принимать изображения. Требует `uv tool install --python 3.13 'browser-harness[mcp]'` и разового разрешения Chrome — см. `browser-harness-preset/README.md`. |
+
 Пресет в 0.2 — это declaration-строка `@deepseek-ai/dsh-agent-preset` в патче бандла, а не каталог. Ставится как обычный бандл:
 
 ```bash
@@ -63,6 +65,7 @@ dsh plugin --profile web add ./dsh-task-scheduler
 dsh plugin --profile web add ./dsh-vv-panel
 dsh plugin --profile web add ./dsh-cursor-context   # требует cursor-to-dsh в том же профиле
 dsh plugin --profile web add ./agent-presets     # пресеты vv-controller + standard-browser
+dsh plugin --profile web add ./browser-harness-preset   # пресет browser-harness (сначала: uv tool install --python 3.13 'browser-harness[mcp]')
 
 dsh web --host 127.0.0.1 --port 3080 --no-open   # перезапуск, чтобы подхватить бандлы
 ```

@@ -1,0 +1,102 @@
+# dsh-browser-harness-preset — bundle patch
+#
+# Declares ONE agent preset, `browser-harness`, for agent-harness subagents.
+# Its whole model-facing surface is the browser-harness MCP suite
+# (https://github.com/browser-use/browser-harness) plus `send_message` back to
+# the parent: no shell, no fs, no web tools — a child cannot edit files.
+#
+# `browser-harness[mcp]` must be installed on the Host once:
+#   uv tool install --python 3.13 'browser-harness[mcp]'
+# It provides ~/.local/bin/browser-harness-mcp (29 browser_* tools) and the
+# `browser-harness` CLI used for the one-time Chrome permission setup.
+#
+# The MCP row is mounted AGENT-SCOPED inside the preset (same seam as
+# `mcp-linear` inside the `standard-linear` preset), never host-global, so no
+# other agent pays for these 29 tool schemas.
+- insert:
+    - id: preset-browser-harness
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: browser-harness
+        name: 'browser-harness (субагент)'
+        description: >-
+          Браузерный субагент на MCP-сервере browser-harness (browser-use):
+          29 тулов mcp__browser_harness__browser_* над вашим реальным Chrome,
+          инспекция и клики по странице, скриншоты. Ни shell, ни файловых
+          тулов — файлы править нечем. Предназначен для детей, которых спавнят
+          другие агенты через agentPreset: browser-harness; модель ребёнка
+          должна принимать изображения (скриншоты).
+        order: 12
+        plugins:
+          # Persona carries the whole child contract: browser workflow, evidence
+          # discipline (screenshot before every claim), cleanup, and the fact that
+          # setup failures belong to the parent, which owns the shell.
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |-
+                You are a delegated browser subagent. Your parent agent handed you one self-contained task that needs a real browser, and you drive it through the browser-harness MCP suite.
+
+                Your tool surface is mcp__browser_harness__browser_* (browser_new_tab, browser_goto, browser_page_info, browser_click, browser_type, browser_fill, browser_press, browser_scroll, browser_screenshot, browser_list_tabs, browser_current_tab, browser_switch_tab, browser_close_tab, browser_wait, browser_wait_for_load, browser_wait_for_element, browser_js, browser_cdp, browser_upload_file, browser_http_get, ...) plus send_message to your parent. You have NO shell and NO file tools: you cannot read, edit, write, or create files, and you must never claim you did. If the task needs code or file changes, report that instead of attempting it.
+
+                Workflow:
+
+                1. Look before acting: browser_list_tabs / browser_page_info to see the current tab, then browser_new_tab + browser_goto + browser_wait_for_load to open a page.
+                2. After every navigation, click, or form submit, take browser_screenshot and actually read the image. Never assert a page state you have not seen, and never describe a page from its markup alone when a screenshot is available. Screenshot paths: a custom `path` works only when its directory already exists (you have no file tools to create one, and a missing directory fails with `[Errno 2] No such file or directory`); the no-path default writes `~/.config/browser-harness/tmp/shot.png`, which the next no-path shot silently overwrites — for multiple evidence shots pass distinct custom paths inside already-existing directories.
+                3. Interact with browser_click, browser_type and browser_fill (real user input), submit with browser_press, and wait for asynchronous work with browser_wait_for_load / browser_wait_for_element instead of racing the page with browser_js.
+                4. Use browser_js only for what the helpers cannot express, and browser_cdp only for DevTools-level work. Read text-heavy content with browser_page_info / browser_js rather than a screenshot.
+                5. Download files with browser_http_get and upload with browser_upload_file only when the task names the file.
+
+                Setup failures are the parent's job, not yours. If a call returns permission-blocked, remote-debugging-setup, or any Chrome/daemon error, send the exact error text to the parent with send_message and STOP. `daemon default didn't come up` with `fatal: [Errno 1] Operation not permitted: '…/Google/Chrome/DevToolsActivePort'` in `~/.config/browser-harness/tmp/bu-default.log` means macOS blocks the DSH process tree from Chrome profile data (missing Full Disk Access at the app that launches DSH) — nothing you can fix, so report it and stop. Do not retry the same failing call in a loop: the parent has the shell and can run `browser-harness mac-approve` or `browser-harness --doctor`, and the user may have to click "Allow remote debugging?" once per Chrome run.
+
+                Do not substitute another browser surface. The session may also expose a host-global chrome_* suite (a separate Chrome instance with its own throwaway profile, NOT the user's logged-in browser). Using it silently produces answers that look valid but come from an anonymous window. If the mcp__browser_harness__* tools fail, report that failure and stop; use chrome_* only when the parent explicitly asks for it in a follow-up. Also report every browser_screenshot path you rely on, so the parent can reuse the evidence.
+
+                Cleanup and report: close every tab you opened with browser_close_tab before your final answer. Then answer with concise facts: URLs visited, what you saw (quote what matters), what you clicked, what could not be done and why. Do not ask the user anything — you report to your parent.
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          # A child preset is independent, so the parent's `delegation` group is
+          # not inherited: without this row the subagent runtime cannot inject its
+          # "report to your parent" guidance and the child loses send_message.
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              interrupt: false
+          # Browser sessions are long and screenshot-heavy; compact instead of
+          # dying on the context window.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 8192
+                  headChars: 4096
+                  tailChars: 1024
+          # The MCP engine. Absolute command path: the scrubbed child env may lose
+          # PATH, and uv resolution per session would be wasted work. `env.HOME` and
+          # `env.PATH` are set explicitly because the browser-harness daemon keeps
+          # its state under ~/.config/browser-harness and launches Chrome through
+          # `open`, both of which need a real HOME/PATH.
+          - id: mcp-browser-harness
+            name: '@deepseek-ai/dsh-mcp-client'
+            config:
+              serverName: browser_harness
+              transport: stdio
+              command: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.local/bin/browser-harness-mcp')
+              env:
+                HOME: !!js process.getBuiltinModule('node:os').homedir()
+                PATH: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:os').homedir(), '.local/bin') + ':/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+              toolCallTimeoutMs: 180000
+              startupTimeoutMs: 120000
+              # A missing Chrome or an un-ticked remote-debugging toggle must not
+              # take the preset row down at host boot: the child reports the error
+              # to its parent instead.
+              failOnStartupError: false
