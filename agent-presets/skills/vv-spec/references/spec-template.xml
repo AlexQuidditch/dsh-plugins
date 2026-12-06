@@ -61,14 +61,16 @@
   </requirements>
   <!-- lifecycle (references/regression-gates.md): required when a path is an overlay lifecycle surface or a
        REQ carries <surface>. One LC-<variant> per overlay variant; <covered-by> names the scenario paths that
-       perform it (whitespace-separated), or <excluded> says why the variant cannot change the outcome. -->
+       perform it (whitespace-separated), or <excluded> says why the variant cannot change the outcome AND
+       either <proof> (the test or probe that shows it; the plan runs it) or <accepted-by> + <revisit> (an accepted
+       risk). An argument from reading the code alone is not an exclusion (lifecycle-exclusion-unproven). -->
   <lifecycle>
     <LC-reload><covered-by></covered-by></LC-reload>
     <LC-deep-link><covered-by></covered-by></LC-deep-link>
     <LC-new-tab><covered-by></covered-by></LC-new-tab>
     <LC-relogin><covered-by></covered-by></LC-relogin>
     <LC-history><covered-by></covered-by></LC-history>
-    <LC-token-expiry><excluded></excluded></LC-token-expiry>
+    <LC-token-expiry><excluded></excluded><proof></proof></LC-token-expiry>
   </lifecycle>
   <!-- persisted-state: required when <paths> files call localStorage / sessionStorage / IndexedDB / cookies.
        format-change yes is a migration: <compat> and a <covered-by> scenario that starts from the old format.
