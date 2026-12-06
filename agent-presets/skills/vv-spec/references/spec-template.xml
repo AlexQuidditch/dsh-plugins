@@ -1,5 +1,6 @@
 <!-- Unique-tag: repeating entities use C-*, M-*, NG-*, REQ-NNN, INV-NNN, FM-NNN names. Replace EXAMPLE ids. Wrappers stay generic. No attributes.
-     Required in every NEW spec (spec_guard_lint errors on a draft without them): <tier>, <verify-profile>, <goal>, <requirements> with at least one REQ-NNN.
+     Required in every NEW spec (spec_guard_lint errors on a draft, and on any package dated on/after the overlay <v2-since> even when approved): <tier>, <verify-profile>, <goal>, <requirements> with at least one REQ-NNN.
+     Never copy the shape of an older spec (a sibling program package, a pre-v2 archive): this template is the contract.
      Tier 3 (formal) also requires <invariants>, <rollback> and <failure-modes>, plus <migration> when <paths> touch migrations, db/schemas, drizzle or .sql.
      Requirement ids are REQ-NNN, never R-NNN: R-NNN is the plan's <renames> entry. -->
 <spec>
@@ -52,9 +53,38 @@
         <dep-ACT-EXAMPLE/>
       </observed-by>
       <proof>e2e</proof>
+      <!-- surface (optional): client-state | routing | session | auth | guard when the requirement is about
+           what the user sees across navigation or storage; it makes the lint require <lifecycle>. -->
+      <surface></surface>
       <acceptance></acceptance>
     </REQ-001>
   </requirements>
+  <!-- lifecycle (references/regression-gates.md): required when a path is an overlay lifecycle surface or a
+       REQ carries <surface>. One LC-<variant> per overlay variant; <covered-by> names the scenario paths that
+       perform it (whitespace-separated), or <excluded> says why the variant cannot change the outcome. -->
+  <lifecycle>
+    <LC-reload><covered-by></covered-by></LC-reload>
+    <LC-deep-link><covered-by></covered-by></LC-deep-link>
+    <LC-new-tab><covered-by></covered-by></LC-new-tab>
+    <LC-relogin><covered-by></covered-by></LC-relogin>
+    <LC-history><covered-by></covered-by></LC-history>
+    <LC-token-expiry><excluded></excluded></LC-token-expiry>
+  </lifecycle>
+  <!-- persisted-state: required when <paths> files call localStorage / sessionStorage / IndexedDB / cookies.
+       format-change yes is a migration: <compat> and a <covered-by> scenario that starts from the old format.
+       Use <unchanged>reason</unchanged> instead of PS entries when no stored value changes. -->
+  <persisted-state>
+    <PS-001>
+      <key></key>
+      <store></store>
+      <format-change></format-change>
+      <compat></compat>
+      <covered-by></covered-by>
+    </PS-001>
+  </persisted-state>
+  <!-- regression-of: only for the fix of an escaped regression — the regressed package id or path.
+       Requires a <lessons> ref and a plan scenario whose <scenario-guards><regression-of> names it. -->
+  <regression-of></regression-of>
   <architecture></architecture>
   <tech-stack></tech-stack>
   <components>

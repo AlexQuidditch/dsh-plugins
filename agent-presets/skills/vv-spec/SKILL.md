@@ -57,6 +57,7 @@ references/design-reasoning.md — cross-scope design: consequence inventory, co
 references/package-layout.md — package directory layout, slug and save rule, program location.
 references/amendment.md — amendment mode for an approved spec (snapshot, delta, AMD-NNN record, amendment card, re-plan) and program package re-entry.
 references/design-context.md — design-context.xml companion: triggers, content, save, presentation.
+references/regression-gates.md — lifecycle matrix (reload, deep link, new tab, relogin, history, token expiry), persisted-state declarations, scenario guard headers, regression intake.
 </index>
 </references_loading>
 
@@ -122,6 +123,7 @@ Floor 1: none of the above; the change stays inside one domain module or one pro
 <do>Read .vvoc/lessons/index.xml and open every lesson whose applies-when matches the request or whose applies-to-paths match the expected paths; carry each into the interview as a known constraint, not a question, and record it in the spec &lt;lessons&gt; as a dep-&lt;slug&gt; ref (re-check against the final &lt;paths&gt; in Phase 8). The refs travel to the plan, the implementer packets and the reviewers; a lesson only in your head reaches none of them.</do>
 <do>List in-flight packages: specs that are approved but not applied, and open programs under .vvoc/programs/. When one of them touches the same paths or surfaces, say so: sibling sessions commit to the same branch, so the two packages must be sequenced or the new one must depend on the other.</do>
 <do>Read the latest .vvoc/handoff/ entry and open .vvoc/work-items/ that name the area; an open follow-up there may already be this request. Call spec_guard_state (no path) for the live in-flight packages; when the handoff carries a &lt;vv_state&gt;, compare it with the live state and tell the user what moved since the handoff (statuses, waves, new failing tasks or addenda, a digest that went stale). The live state wins; the handoff explains it.</do>
+<do>When the request reports a regression of a delivered package ("it worked before", an operator repro), load references/regression-gates.md and run regression_intake first: the scenario that should have caught it and the lesson come before the fix spec.</do>
 <do>When the request changes an approved spec (or arrives from vv-execute Path A/B or vv-plan as a spec change), load references/amendment.md and run amendment_mode instead of Phases 1–9. When it creates or resumes a program package (or arrives from vv-execute Path C), load references/amendment.md and apply program_reentry through the normal phases.</do>
 <exit>The overlay and primer are read; you know whether this continues an existing draft, amends an approved spec, or specifies a program package, which lessons apply, and which in-flight packages overlap.</exit>
 </phase_0_orient>
@@ -154,7 +156,7 @@ Floor 1: none of the above; the change stays inside one domain module or one pro
 
 <phase_5_interview>
 <entry>Phases 3 and 4 done.</entry>
-<load>When the change is cross-scope (Phase 4 ran and found consumers): references/design-reasoning.md.</load>
+<load>When the change is cross-scope (Phase 4 ran and found consumers): references/design-reasoning.md. When a path is a lifecycle surface (overlay &lt;vv-quality-gates&gt;), a requirement is about client state, routing, guards or the session, or a file uses persisted client state: references/regression-gates.md.</load>
 <do>Tier 1: Architecture Sketch Mode (tier-sketch.md). Tier 2/3: the decision-tree walk (interview.md), opening with the roadmap; Tier 3 adds the formal questions (tier-formal.md). Cross-scope: build the consequence inventory and the consumer contracts before the approach fork, and choose the decomposition strategy (design-reasoning.md). Re-run the census whenever an answer changes the deletion or rename surface. Keep the decision ledger.</do>
 <exit>Every roadmap section is closed (Tier 1: the user reviewed the pseudo-code), &lt;paths&gt; is complete, and every requirement has a writable acceptance.</exit>
 </phase_5_interview>
@@ -254,6 +256,7 @@ Floor 1: none of the above; the change stays inside one domain module or one pro
 <check>Ambiguity check: Could any requirement be interpreted two different ways? If so, pick one interpretation and make it explicit.</check>
 <check>Tier-appropriateness: For Tier 1, is the prose truly minimal (just context)? For Tier 3, are invariants and failure modes explicit?</check>
 <check>Boundary: Does &lt;architecture&gt; record CLASSIFY_BOUNDARY (domain-only | app-assembly | platform-extension | cross-cutting)? Does that match the components? Does &lt;verify-profile&gt; follow the overlay's verify-profiles rules for that class and the final &lt;paths&gt;?</check>
+<check>Regression gates: When references/regression-gates.md applies, did you run its self-review (lifecycle matrix, persisted state, guarded scenarios, regression)?</check>
 <check>Lessons: Does &lt;lessons&gt; reference every lesson that shaped a decision, and every lesson whose applies-to-paths match the final &lt;paths&gt; (spec_guard_lint lesson-unreferenced)? Does every ref resolve to an index entry (lesson-ref)?</check>
 <check>Paths: Does &lt;paths&gt; list every created/modified/deleted file as P-NNN, including barrels, route tables and tests the change edits (the plan may write nothing outside it)? If any path touches db/schemas/, contracts/, or migrations, is &lt;impact&gt; present (impact-present)?</check>
 <check>Unique-tag: Do repeating entities use C-*, M-*, NG-* tag names rather than generic &lt;component&gt;/&lt;module&gt;/&lt;non-goal&gt; wrappers? (Skip if this is a legacy package not being rewritten.)</check>
@@ -269,7 +272,7 @@ Floor 1: none of the above; the change stays inside one domain module or one pro
 <rule>If a design-context.xml was proposed or created during the session, present it alongside spec.xml. Label the companion clearly as explanatory/non-normative context for planners and reviewers — spec.xml wins on any conflict. If the user requests changes, keep the spec as draft and update both spec.xml and design-context.xml as needed before re-presenting.</rule>
 <rule>If the user requests changes, keep the document status as draft, make the changes, and re-present the spec. Re-run self-review after changes.</rule>
 <rule>Once approved, the spec changes only through amendment mode (references/amendment.md): an AMD-NNN record, an amendment card, and a re-approval that spec_guard_approve refuses without that record.</rule>
-<rule>After explicit user approval, update the saved spec file so the top-level status is &lt;status&gt;approved&lt;/status&gt;, then immediately call `spec_guard_approve` on spec.xml (tool from dsh-vv-spec-guard) and report the recorded digest prefix. If the tool is unavailable, say so explicitly in the approval message (approval-unverified) — never claim a digest-bound approval that did not happen. Then present the approved document state.</rule>
+<rule>After explicit user approval, update the saved spec file so the top-level status is &lt;status&gt;approved&lt;/status&gt;, then immediately call `spec_guard_approve` on spec.xml (tool from dsh-vv-spec-guard) and report the recorded digest prefix. spec_guard_approve refuses a spec with lint errors: fix them and ask for approval again; never hand-edit approvals.json around the refusal. If the tool is unavailable, say so explicitly in the approval message (approval-unverified) — never claim a digest-bound approval that did not happen. Then present the approved document state.</rule>
 </user_approval_gate>
 
 <handoff>
