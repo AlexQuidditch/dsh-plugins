@@ -42,7 +42,8 @@
     "@deepseek-ai/cordis": "^4.0.1"
   },
   "dependencies": {
-    "typescript": "^6.0.3"
+    "typescript": "^6.0.3",
+    "@alexquidditch/dsh-spec-guard": "file:../packages/dsh-spec-guard"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.0.1",

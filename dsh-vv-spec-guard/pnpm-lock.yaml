@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@alexquidditch/dsh-spec-guard':
+        specifier: file:../packages/dsh-spec-guard
+        version: file:../packages/dsh-spec-guard
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
@@ -20,6 +23,16 @@ importers:
         version: 24.13.3
 
 packages:
+
+  '@alexquidditch/dsh-spec-guard@file:../packages/dsh-spec-guard':
+    resolution: {directory: ../packages/dsh-spec-guard, type: directory}
+    engines: {node: '>=20'}
+    hasBin: true
+    peerDependencies:
+      eslint: '>=9'
+    peerDependenciesMeta:
+      eslint:
+        optional: true
 
   '@deepseek-ai/cordis@4.0.1':
     resolution: {integrity: sha512-YBdskTU2Po1kru3GgcUWUbkTsPMA9LkSQDAY8rBkFJeajdgcQad3QPJZE26JyK99Xb6HaASvoXg2DSUTeN/0Nw==}
@@ -51,6 +64,10 @@ packages:
     resolution: {integrity: sha512-AsuCzffGHJybSaRrmr5eHr81mwJU3kjw6M+uprWvCXiNeN9SOGwQ3Jn8jb8m3Z6izVgknn1R0FTCEAP2QrLY/w==}
 
 snapshots:
+
+  '@alexquidditch/dsh-spec-guard@file:../packages/dsh-spec-guard':
+    dependencies:
+      typescript: 6.0.3
 
   '@deepseek-ai/cordis@4.0.1':
     dependencies:
