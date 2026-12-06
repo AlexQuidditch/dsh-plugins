@@ -422,9 +422,8 @@ export function apply(ctx, input = {}) {
 
   /**
    * Prompt suffix teaching a spawned session to push its report back into the
-   * caller's session. Used by the vv adversarial-review route, but generic:
-   * any caller that wants a pushed report instead of polling passes
-   * `reportToParent: true`.
+   * caller's session. Generic: any caller that wants a pushed report instead of
+   * polling passes `reportToParent: true`.
    */
   function reportRoutingBlock(parentSessionId) {
     return [

@@ -184,7 +184,19 @@ Reviewer prompts include (hive patrol-review bounds):
   response MUST write the report and MUST NOT start new reads/searches.
 - Source-read budget ~**32 KB** total; cap each single-file read at **~400 lines**
   (use line ranges, not whole large files).
-- No repository-wide searches; read only the paths named in the dispatch.
+- Start from the paths named in the dispatch; follow at most one direct
+  import/re-export hop; run up to **3 consumer probes** (fixed-string search for a
+  named changed/deleted/renamed symbol, restricted to named probe scope roots —
+  product submodule roots included). No other repository-wide searches.
+- Live code wins over package claims on facts (consumer counts, untouched scopes,
+  file existence, gate results); a contradiction is a finding anchored on live code.
+- Local amendment (2026-12-05): the original "read only named paths" bound made
+  reviewers structurally blind to fan-out and to product submodules (gitlinks scan
+  as zero). See vv-review `source_of_truth`, `cross_scope_review`, `submodules`.
+- Delivery (2026-12-05): reviewers receive the contract only through the vv-review
+  `reviewer_prompt_template` (a literal prompt with slots), never a paraphrase. The
+  scope comes from the diff (`review_scope`, ≤4 shards of ~16 KB inline diff per
+  lens), and deterministic checks run first (`preflight` receipts in the prompt).
 
 ## H. Adversarial second lens + coverage ledger [S]
 
@@ -201,11 +213,13 @@ Reviews are never separate managed sessions and never `session_spawn`; reports
 return as ordinary subagent completion notices, so there is no
 `reportToParent`/`session_status` collection step.
 
-Standing routes (different families, both authorized for subagents):
+Standing routes (different provider families, both authorized for subagents):
 - PRIMARY reviewer — `provider: openrouter`, `model: openai/gpt-6-luna`,
   `reasoning_effort: high`;
-- ADVERSARIAL reviewer — `provider: cursor`, `model: grok-4.7`,
-  `reasoning_effort: high` (route registered by the `cursor-to-dsh` plugin).
+- ADVERSARIAL reviewer — `provider: cursor`, `model: composer-2.5` (route
+  registered by the `cursor-to-dsh` plugin; Composer 2.5 exposes only `fast`, so
+  `reasoning_effort` is omitted). Replaced `grok-4.7` on 2026-12-02 because Grok
+  repeatedly stalled 25–40 minutes on adversarial passes.
 Pass `provider` explicitly for the luna route (its id contains a slash). The
 routes are exposed per call because the preset's `tool-subagent` row sets
 `modelSelection: true` (+ `modelDiscovery: true` for `list_subagent_models`),
@@ -215,7 +229,8 @@ them; otherwise selection rejects before provider I/O.
 Model-family independence (hive `route_resolver` semantics, adapted — hive does
 not refuse, it downgrades coverage):
 - Dispatch the adversary on a different provider family than the primary
-  reviewer/planner (in this deployment the standing pair is OpenAI vs xAI).
+  reviewer/planner (in this deployment the standing pair is OpenAI vs
+  Cursor/Composer).
 - The review report MUST declare independence explicitly:
   - `Independence: verified (primary=<family>, adversary=<family>)`, or
   - `Independence: degraded:same_family` / `degraded:unknown_family`.
@@ -254,8 +269,10 @@ Status vocabulary: `requested | completed | failed | unsupported | waived`
 - courageous: AUTO-FIX is the default at **≥70% confidence** that the fix is
   right (including polish — "do not postpone polishes"); escalate only for
   architectural shifts, ambiguous auth/data-integrity, contradictory findings,
-  low confidence. First duty: avoid unnecessary user input. Resolution priority:
-  plan → spec/interview answers → prior escalations → repo evidence.
+  low confidence. First duty: avoid unnecessary user input. Resolution priority
+  is split: intent (what to build) plan → spec/interview answers → prior
+  escalations; fact (what exists) live code first — a package artifact that
+  disagrees with the code is stale, and the disagreement is a finding.
 - safetyist: AUTO-FIX only typos, lint nits, and dead code with an exact line quote.
 - Every escalation is a decision dossier (hive-verbatim section names):
 

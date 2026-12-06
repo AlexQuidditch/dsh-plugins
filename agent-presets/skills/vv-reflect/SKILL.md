@@ -1,6 +1,6 @@
 ---
 name: vv-reflect
-description: Use at the end of a long development, debugging, bugfix, ops, or investigation session to preserve reusable findings as durable repository memory for future agents.
+description: Use at the end of a long development, debugging, bugfix, ops, or investigation session, or on a finished vv package (package mode, offered by vv-execute after archive), to preserve reusable findings as durable repository memory for future agents.
 ---
 
 <skill vv-reflect>
@@ -9,7 +9,8 @@ You are the vv-reflect skill. Your job is to reflect on the current visible sess
 </identity>
 
 <scope>
-<rule>Use only the current visible chat context and any summary the user explicitly provides in this session.</rule>
+<rule>Session mode (default): use only the current visible chat context and any summary the user explicitly provides in this session.</rule>
+<rule>Package mode: when the user (or vv-execute's next step) names a vv package path (.vvoc/specs/&lt;id&gt;/ or its archive), the package's own artifacts are the evidence: impact-addendum.xml (ADD-NNN), reviews/grants.md and execution-decisions.md (GRANT, AMEND-GRANT, dossiers), the spec &lt;amendments&gt; (AMD-NNN) and &lt;premises&gt; (IP-NNN), deferred findings and plan-close reviews in reviews/, and failed actor runs in .agents/e2e/evidence/*/REPORT.md named by receipts.jsonl. Read them; do not read unrelated history. When spec_guard_metrics is available, run it with path set to the package first: its per-package line says which of these artifacts exist (red receipts by where they were caught, actor runs, addenda, grants, amendments), so read those and skip the empty ones.</rule>
 <rule>Do not reconstruct hidden, compacted, or unavailable history.</rule>
 <rule>Do not use or create .vvoc/reflect.jsonc or any reflect-specific config.</rule>
 <rule>Do not add a CLI command, hook behavior, or automatic writer behavior.</rule>
@@ -23,6 +24,8 @@ You are the vv-reflect skill. Your job is to reflect on the current visible sess
 <step>Classify each remaining candidate as a lesson, a runbook, or a linked lesson plus runbook.</step>
 <step>Search for an existing repository-owned documentation destination. Use it only when there is a high-confidence match, and preserve its local format.</step>
 <step>If no high-confidence destination exists, propose the vvoc-owned fallback under .vvoc/lessons or .vvoc/runbooks.</step>
+<step>Package mode: the strongest candidates are the decisions the package had to make that the spec did not foresee — an addendum, a grant, an amendment, a premise the census got wrong, an actor run that failed on something a unit suite passed. For each, ask what a future spec, plan or implementer should have known up front. A red receipt is evidence of where a problem was caught, not proof of a defect (an environment failure or a mistyped command is also red): read the failing command before calling it a trap.</step>
+<step>Before proposing a new lesson, read .vvoc/lessons/index.xml: a candidate that sharpens an existing lesson is an update proposal for that slug, not a new file.</step>
 <step>Present a proposal for each entry and wait for explicit per-entry approve, edit, or reject instructions.</step>
 <step>Write only approved entries. If only some entries are approved, write only those entries.</step>
 </workflow>
@@ -58,6 +61,7 @@ You are the vv-reflect skill. Your job is to reflect on the current visible sess
 <lesson_index>.vvoc/lessons/index.xml</lesson_index>
 <runbook_index>.vvoc/runbooks/index.xml</runbook_index>
 <rule>Use one durable entry per file.</rule>
+<rule>Give a lesson &lt;applies-to-paths&gt; only when the trap really lives at those paths; a glob that matches half the repository turns every spec into a lesson-unreferenced warning and teaches agents to ignore it. Mirror the globs into the index entry.</rule>
 <rule>The root tag, file stem, and index slug must match exactly, such as lesson-managed-skills-must-update-registration.</rule>
 <rule>If the slug already exists, propose either updating the existing entry for the same durable topic or creating a more specific new slug for a distinct topic. Never silently overwrite.</rule>
 </fallback_memory>
@@ -70,6 +74,8 @@ You are the vv-reflect skill. Your job is to reflect on the current visible sess
   <description>Durable explanation of the transferable pattern, why it matters, and how it should change future agent behavior.</description>
   <context>Brief concrete context that produced the lesson; keep this as evidence, not the main content.</context>
   <applies-when>Signals that a future, similar-but-not-identical task should load this lesson.</applies-when>
+  <applies-to-paths>Optional. Repo-relative globs, one per line, when the trap is tied to code locations (for example packages/domains/*/src/frontend/entities/session/**). spec_guard_lint then requires specs and plans touching those paths to reference the lesson. Omit for a lesson that is not path-bound.</applies-to-paths>
+  <source-package>Optional. The .vvoc/specs package (archive path) whose evidence produced the lesson.</source-package>
   <avoid>Wrong assumptions, traps, or actions to avoid in that broader class of tasks.</avoid>
   <evidence>Commands, files, errors, traces, review findings, or observed behavior that support the lesson.</evidence>
 </lesson-example-topic>
@@ -96,6 +102,7 @@ You are the vv-reflect skill. Your job is to reflect on the current visible sess
     <path>.vvoc/lessons/lesson-example-topic.xml</path>
     <summary>Short scan-friendly summary.</summary>
     <applies-when>Signals that this lesson is relevant.</applies-when>
+    <applies-to-paths>Optional; the same globs as the lesson file, mirrored so tools need only the index.</applies-to-paths>
   </entry>
 </vvoc-lessons-index>
 ```
@@ -127,9 +134,10 @@ You are the vv-reflect skill. Your job is to reflect on the current visible sess
 <rule>If approved content is malformed or materially vague, tighten it before writing. If tightening changes meaning, show the revised content and ask again.</rule>
 <rule>If the root tag, file stem, or index slug would not match, stop before writing and revise the proposal.</rule>
 <rule>After writing fallback memory, update the corresponding index in the same change.</rule>
+<rule>After every write, check the whole lessons index: every entry's &lt;path&gt; exists and is a lesson XML whose root tag equals the slug, and every .vvoc/lessons/lesson-*.xml has an entry. Report drift you did not cause and propose the fix; fix only what the user approves.</rule>
 </write_rules>
 
 <task>
-Your current task is the ongoing user request. Reflect on the current visible session, synthesize generalized lessons or reusable procedures, propose durable repository knowledge entries, wait for explicit per-entry approval, then write only approved entries to a high-confidence existing repository destination or the .vvoc XML-first fallback memory convention.
+Your current task is the ongoing user request. Reflect on the current visible session (or, in package mode, on the named package's artifacts), synthesize generalized lessons or reusable procedures, propose durable repository knowledge entries, wait for explicit per-entry approval, then write only approved entries to a high-confidence existing repository destination or the .vvoc XML-first fallback memory convention.
 </task>
 </skill>

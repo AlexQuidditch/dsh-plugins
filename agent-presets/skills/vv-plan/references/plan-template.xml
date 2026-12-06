@@ -15,6 +15,13 @@
     <verify_overlay_profile>baseline</verify_overlay_profile>
   </meta>
 
+  <!-- lessons: every spec <lessons> ref, plus lessons whose applies-to-paths match a task <file>
+       (lesson-carry / lesson-unreferenced). vv-execute puts their summary and avoid text into the
+       implementer packets and the reviewer prompts. -->
+  <lessons>
+    <dep-lesson-example/>
+  </lessons>
+
   <architecture>
     <M-EXAMPLE>
       <purpose></purpose>
@@ -67,12 +74,26 @@ export type ExampleType = {
         <acceptance>
           <AC-001></AC-001>
         </acceptance>
+        <!-- verification: command for build/type/pure-logic checks; scenario + actor for every
+             task covering an e2e/probe requirement (the scenario path under .agents/e2e/scenarios/). -->
         <verification>
           <command></command>
+          <scenario></scenario>
+          <actor></actor>
         </verification>
       </T-001>
     </wave-1>
   </tasks>
+
+  <!-- Requirement coverage: required when the spec has <requirements>. One entry per spec
+       REQ-NNN (tag = the requirement id) listing the tasks that implement it, or a program
+       deferral. The covering tasks' AC-NNN realize the requirement's <acceptance>. -->
+  <requirement-coverage>
+    <REQ-001>
+      <covered-by><dep-T-001/></covered-by>
+      <!-- when a program package owns it instead: <deferral-target><dep-P-EXAMPLE/></deferral-target> -->
+    </REQ-001>
+  </requirement-coverage>
 
   <!-- Cross-scope coverage (P3): required when the spec has <impact>. Map each spec
        impact consumer scope to the task(s) covering it, or an explicit deferral node
@@ -81,6 +102,8 @@ export type ExampleType = {
   <consumer-coverage>
     <CC-001>
       <scope></scope>
+      <!-- the spec <design> consumer contract for this scope, when it has one -->
+      <contract>CON-001</contract>
       <covered-by><dep-T-001/></covered-by>
       <!-- when deferred instead of covered: <deferral-target><dep-P-EXAMPLE/></deferral-target> -->
     </CC-001>
