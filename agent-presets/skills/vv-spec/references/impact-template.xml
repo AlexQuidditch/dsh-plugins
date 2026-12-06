@@ -22,7 +22,9 @@
     <scope-dir></scope-dir>
     <!-- scope declaring the deleted symbol; excluded from consumer fan-out. -->
     <owner-scope></owner-scope>
-    <!-- derived from plan <deletes>/<renames>; census-incomplete checks plan ⊆ this set. -->
+    <!-- comma-separated. FINAL census only (vv-spec census_loop pass 2): deleted-paths =
+         exactly the spec <paths> entries with role delete, submodule paths excepted
+         (census-input-mismatch). census-incomplete checks plan <deletes> ⊆ this set. -->
     <deleted-symbols></deleted-symbols>
     <deleted-paths></deleted-paths>
     <!-- sha256 of canonical host census output (§14.3): includes analyzer version,
@@ -64,8 +66,15 @@
     </untouched-verification>
   </S-EXAMPLE>
   <implicit-premises>
-    <!-- behavioral rules riding detected couplings (interview-surfaced). -->
-    <IP-001></IP-001>
+    <!-- behavioral rules riding detected couplings (interview-surfaced). Every premise is
+         resolved by the user's decision: kept → a REQ-NNN that preserves it (its acceptance
+         proves the behavior survives); dropped → an NG-<Id> non-goal saying it is
+         intentionally not preserved. resolved-by names that REQ-NNN or NG-<Id>;
+         spec_guard_lint reports an unresolved premise (implicit-premise-resolution). -->
+    <IP-001>
+      <premise></premise>
+      <resolved-by></resolved-by>
+    </IP-001>
   </implicit-premises>
   <!-- single-package | program. WARN mode allows recorded single-package choice;
        ERROR mode (post-calibration) forces program (no override grant). -->

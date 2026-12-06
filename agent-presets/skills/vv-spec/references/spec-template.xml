@@ -1,7 +1,60 @@
-<!-- Unique-tag: repeating entities use C-*, M-*, NG-* names. Replace EXAMPLE ids. Wrappers stay generic. No attributes. -->
+<!-- Unique-tag: repeating entities use C-*, M-*, NG-*, REQ-NNN, INV-NNN, FM-NNN names. Replace EXAMPLE ids. Wrappers stay generic. No attributes.
+     Required in every NEW spec (spec_guard_lint errors on a draft without them): <tier>, <verify-profile>, <goal>, <requirements> with at least one REQ-NNN.
+     Tier 3 (formal) also requires <invariants>, <rollback> and <failure-modes>, plus <migration> when <paths> touch migrations, db/schemas, drizzle or .sql.
+     Requirement ids are REQ-NNN, never R-NNN: R-NNN is the plan's <renames> entry. -->
 <spec>
   <status>draft</status>
+  <!-- level: 1 (sketch) | 2 (standard) | 3 (formal). The tier is persisted so the plan, the
+       reviewers and the lint read it instead of guessing. Never the pre-v2 name form <tier>formal</tier>.
+       rationale: why this risk profile; "override: <reason>" when the level is below the floor.
+       signals: the tier_signals that fired (for example "floor-3: migrations/; floor-2: platform-extension"), or "none". -->
+  <tier>
+    <level></level>
+    <rationale></rationale>
+    <signals></signals>
+  </tier>
+  <!-- verify-profile: one of the overlay's allowed profiles (baseline | domain-feature | platform-extension | migration | app-assembly),
+       selected by the overlay's verify-profiles rules. vv-plan copies it into meta verify_overlay_profile. -->
+  <verify-profile></verify-profile>
+  <!-- program / package-id: only for a package of a program (references/amendment.md program_reentry):
+       the .vvoc/programs/<id>/program.xml path and the P-<Id> node this spec delivers. Omit both otherwise. -->
+  <program></program>
+  <package-id></package-id>
   <goal></goal>
+  <!-- lessons: dep-<slug> refs of the .vvoc/lessons entries that apply (Phase 0; re-checked against the
+       final <paths>). Every ref resolves to .vvoc/lessons/index.xml (lesson-ref); a lesson whose
+       applies-to-paths match <paths> and is not referenced is lesson-unreferenced. Omit when none apply. -->
+  <lessons>
+    <dep-lesson-example/>
+  </lessons>
+  <!-- One ACT-<Id> per actor kind the change affects. account: the seeded account by name
+       (credentials file or product AGENTS.md), never a password. -->
+  <actors>
+    <ACT-EXAMPLE>
+      <kind></kind>
+      <product></product>
+      <account></account>
+      <observes></observes>
+    </ACT-EXAMPLE>
+  </actors>
+  <!-- One REQ-NNN per independently verifiable requirement. statement: what must be true.
+       proof: e2e (actor in the browser, the default) | probe (runtime request as an actor or
+       external caller) | command (only when no actor can observe it; then no-actor-because).
+       observed-by: dep-ACT-<Id> refs, required for e2e and probe.
+       acceptance: the actor's steps and the observable result, runnable by a zero-context agent.
+       Unit tests are never the acceptance of a user-observable requirement.
+       The plan maps every REQ to tasks in <requirement-coverage>; its AC-NNN realize this
+       acceptance and must not contradict it. -->
+  <requirements>
+    <REQ-001>
+      <statement></statement>
+      <observed-by>
+        <dep-ACT-EXAMPLE/>
+      </observed-by>
+      <proof>e2e</proof>
+      <acceptance></acceptance>
+    </REQ-001>
+  </requirements>
   <architecture></architecture>
   <tech-stack></tech-stack>
   <components>
@@ -21,6 +74,9 @@
   </pseudocode>
   <data-flow></data-flow>
   <error-handling></error-handling>
+  <!-- testing: how the requirement proofs run (scenario files, actor matrix, data preconditions,
+       real-input tools) and which non-acceptance tests exist and why (pure-logic contracts,
+       red-first regression pins). Never a list of happy-path unit tests. -->
   <testing>
     <strategy></strategy>
     <coverage></coverage>
@@ -28,4 +84,45 @@
   <non-goals>
     <NG-EXAMPLE></NG-EXAMPLE>
   </non-goals>
+  <!-- amendments: written only by amendment mode (references/amendment.md), never in a first draft.
+       One AMD-NNN per re-approval of changed bytes. trigger: user | ADD-NNN | GRANT-NNN | plan-paths-subset | ...;
+       changes: the ids and sections changed (REQ-003 acceptance, P-014 added, IP-007 added);
+       spec-before: the sha256 of the approved spec.xml this amendment replaces (approvals.json);
+       affects: dep-T-NNN refs of the plan tasks that change, or none;
+       re-review: the delta-review lenses and verdicts, "skipped: safe_auto - <why>", or none. -->
+  <amendments>
+    <AMD-001>
+      <date></date>
+      <trigger></trigger>
+      <reason></reason>
+      <changes></changes>
+      <spec-before></spec-before>
+      <affects></affects>
+      <re-review></re-review>
+    </AMD-001>
+  </amendments>
+  <!-- Tier 3 (formal) sections. Omit them entirely at Tier 1-2. -->
+  <!-- invariants: properties that must hold before, during and after the change. Each one
+       names how it is checked (property test, DB constraint, runtime assertion). -->
+  <invariants>
+    <INV-001>
+      <statement></statement>
+      <checked-by></checked-by>
+    </INV-001>
+  </invariants>
+  <!-- rollback: the exact steps that return production to the previous state, and the
+       point after which rollback is no longer possible (if any). Two-repository changes
+       roll back the submodule first, then the gitlink. -->
+  <rollback></rollback>
+  <!-- migration: data and schema migration strategy (expand/contract, backfill, dual
+       write, cutover). Required at Tier 3 when <paths> touch migrations or schemas. -->
+  <migration></migration>
+  <!-- failure-modes: one FM-NNN per way the change can fail in production. -->
+  <failure-modes>
+    <FM-001>
+      <failure></failure>
+      <detection></detection>
+      <mitigation></mitigation>
+    </FM-001>
+  </failure-modes>
 </spec>
