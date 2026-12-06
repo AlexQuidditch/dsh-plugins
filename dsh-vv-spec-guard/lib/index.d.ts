@@ -69,15 +69,6 @@ export declare function verdictLine(verdict: LintVerdict, maxChars: number): str
  * call shape is still accepted for backward compatibility.
  */
 export declare function lintFile(name: string, text: string, options?: PlanLintOptions | string): LintVerdict;
-/**
- * Parse receipts.jsonl tolerantly (§L).
- *
- * Every non-empty line must be a JSON object; only `task_id`, `command`, and
- * `exit_code` are used by the lint, and other documented fields (`ts`, `ac_id`,
- * `output_digest`, `output_tail`, `head_oid`, `provenance`) are preserved by
- * the writer, not needed here. Malformed lines are reported so the host can
- * surface a `receipt-malformed` warning instead of failing the whole verdict.
- */
 export declare function parseReceiptsJsonl(text: string): {
     receipts: ReceiptLike[];
     malformed: Array<{

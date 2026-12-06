@@ -7,7 +7,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { lintPlan, lintSpec, parseCoverageGaps, parseQualityGates, parseScenarioGuards } from './lib/lint.js'
-import { packageDateOf } from './lib/index.js'
+import { packageDateOf, parseReceiptsJsonl } from './lib/index.js'
 
 let pass = 0
 let fail = 0
@@ -65,7 +65,7 @@ const HEAD = '<tier><level>3</level><rationale>r</rationale><signals>s</signals>
 const REQ = (surface = '') => `<requirements><REQ-001><statement>s</statement>${surface}<proof>command</proof><no-actor-because>x</no-actor-because><acceptance>a</acceptance></REQ-001></requirements>`
 const pathsXml = (...list) => `<paths>${list.map((path, i) => `<P-00${i + 1}><path>${path}</path><role>modify</role></P-00${i + 1}>`).join('')}</paths>`
 const v2spec = (body, status = 'draft') => `<spec><status>${status}</status>${HEAD}<goal>g</goal>${REQ()}${body}</spec>`
-const LC_ALL = (scenario) => `<lifecycle>${GATES.lifecycleVariants.map((variant) => `<LC-${variant}>${variant === 'token-expiry' ? '<excluded>no tokens in this flow</excluded>' : `<covered-by>${scenario}</covered-by>`}</LC-${variant}>`).join('')}</lifecycle>`
+const LC_ALL = (scenario) => `<lifecycle>${GATES.lifecycleVariants.map((variant) => `<LC-${variant}>${variant === 'token-expiry' ? '<excluded>no tokens in this flow</excluded><accepted-by>op</accepted-by><revisit>when the flow gains tokens</revisit>' : `<covered-by>${scenario}</covered-by>`}</LC-${variant}>`).join('')}</lifecycle>`
 const INDEX = [
   { path: '.agents/e2e/scenarios/reload.md', guarded: true, guards: ['**/entities/session/**'], critical: true, regressionOf: ['2026-12-05-p2'], lifecycle: ['reload', 'deep-link', 'new-tab', 'relogin', 'history'] },
   { path: '.agents/e2e/scenarios/plain.md', guarded: false, guards: [], critical: false, regressionOf: [], lifecycle: [] },
@@ -155,6 +155,60 @@ check('prose e2e report but no actor receipts → e2e-report-unreceipted', has(c
 check('malformed GAP → coverage-gap-record', has(close(allGreen, { coverageGapsText: '<coverage-gaps><GAP-001><evidence>reviews/x.md</evidence></GAP-001></coverage-gaps>' }), 'coverage-gap-record'))
 const oldClose = lintPlan(closePlan, { ...popts({ receipts: [], reviewTexts: [gapReview] }), packageDate: '2026-12-01' })
 check('grandfathered package at close: non-critical unrun and gaps are warnings, critical unrun stays an error', has(oldClose, 'scenario-unrun') && msg(oldClose, 'scenario-unrun').includes('reload.md') && !msg(oldClose, 'scenario-unrun').includes('plain.md') && has(oldClose, 'evidence-gap-unrecorded', 'warnings'), oldClose)
+
+// ── gate: lifecycle exclusions need a proof or an accepted risk ───────────────
+const LC_EXCL = (entry) => v2spec(pathsXml(SESSION) + `<lifecycle>${GATES.lifecycleVariants.map((variant) => `<LC-${variant}>${variant === 'token-expiry' ? entry : '<covered-by>.agents/e2e/scenarios/reload.md</covered-by>'}</LC-${variant}>`).join('')}</lifecycle>`)
+const bare = lintSpec(LC_EXCL('<excluded>no tokens in this flow</excluded>'), sopts())
+check('exclusion by argument only → lifecycle-exclusion-unproven', msg(bare, 'lifecycle-exclusion-unproven').includes('<LC-token-expiry>'), bare.errors)
+check('exclusion with <proof> → clean', !has(lintSpec(LC_EXCL('<excluded>x</excluded><proof>packages/x/src/session.test.ts</proof>'), sopts()), 'lifecycle-exclusion-unproven'))
+check('exclusion with <accepted-by> and <revisit> → clean', !has(lintSpec(LC_EXCL('<excluded>x</excluded><accepted-by>op 2026-12-06</accepted-by><revisit>when tokens rotate</revisit>'), sopts()), 'lifecycle-exclusion-unproven'))
+check('<accepted-by> without <revisit> → still unproven', has(lintSpec(LC_EXCL('<excluded>x</excluded><accepted-by>op</accepted-by>'), sopts()), 'lifecycle-exclusion-unproven'))
+const PROOF_SPEC = LC_EXCL('<excluded>x</excluded><proof>packages/x/src/session.test.ts::expired token</proof>').replace('<status>draft</status>', '<status>approved</status>')
+check('proof test the plan never runs → lifecycle-proof-unplanned', msg(lintPlan(plan(task('T-001', SESSION, '.agents/e2e/scenarios/reload.md')), popts({ specText: PROOF_SPEC })), 'lifecycle-proof-unplanned').includes('session.test.ts'))
+const proofTask = `<T-002><title>t</title><file>packages/x/src/session.ts</file><acceptance><AC-001>c</AC-001></acceptance><verification><command>bun test packages/x/src/session.test.ts</command></verification></T-002>`
+check('proof test in a plan command → clean', !has(lintPlan(plan(task('T-001', SESSION, '.agents/e2e/scenarios/reload.md') + proofTask), popts({ specText: PROOF_SPEC })), 'lifecycle-proof-unplanned'))
+
+// ── gate: vague actor in scenario steps ───────────────────────────────────────
+const vague = parseScenarioGuards('v.md', '# s\n\n## Steps\n7. Cold-load each URL with the acting kind that can see it.\n8. Sign in as any actor and open /x.\n\n## Notes\n- with any account is fine here\n')
+check('vague actor phrases found in steps, not in Notes', vague.vagueActor.length === 2 && vague.vagueActor.some((p) => /kind that can see it/.test(p)) && vague.vagueActor.some((p) => /as any actor/.test(p)), vague.vagueActor)
+check('concrete actor → no vague phrase', parseScenarioGuards('c.md', '# s\n\n## Steps\n1. As PLATFORM Schools overseer, cold-load /organizations.\n2. Any user who is signed out lands on sign-in.\n').vagueActor.length === 0)
+const VINDEX = INDEX.map((entry) => entry.path.endsWith('reload.md') ? { ...entry, vagueActor: ['with the acting kind that can see it'] } : entry.path.endsWith('billing.md') ? { ...entry, vagueActor: ['as any actor'] } : entry)
+const vaguePlan = lintPlan(plan(task('T-001', SESSION, '.agents/e2e/scenarios/reload.md') + task('T-002', 'packages/x/src/b.ts', '.agents/e2e/scenarios/billing.md')), popts({ scenarioIndex: VINDEX }))
+check('critical planned scenario with a vague actor → scenario-vague-actor error; non-critical → warning', msg(vaguePlan, 'scenario-vague-actor').includes('reload.md') && !msg(vaguePlan, 'scenario-vague-actor').includes('billing.md') && msg(vaguePlan, 'scenario-vague-actor', 'warnings').includes('billing.md'), vaguePlan)
+
+// ── gates at close: regression baseline red, blind replay, run invariants ─────
+const R = '.agents/e2e/scenarios/reload.md'
+const P = '.agents/e2e/scenarios/plain.md'
+const clean = { console_errors: 0, unexpected_http: 0 }
+const regClose = (receipts) => lintPlan(closePlan, popts({ specText: REG_SPEC, receipts, baselineOid: BASE }))
+const regNoBase = regClose([run(R, 0, undefined, clean), run(P, 0, undefined, clean)])
+check('regression scenario without a baseline run → regression-baseline-missing', msg(regNoBase, 'regression-baseline-missing').includes('reload.md'), regNoBase.errors)
+const regGreenBase = regClose([run(R, 0, BASE, clean), run(R, 0, undefined, clean), run(P, 0, undefined, clean)])
+check('regression scenario green on the baseline → regression-not-reproduced', has(regGreenBase, 'regression-not-reproduced') && !has(regGreenBase, 'regression-baseline-missing'), regGreenBase.errors)
+const regRedBase = regClose([run(R, 1, BASE, clean), run(R, 0, undefined, clean), run(P, 0, undefined, clean)])
+check('regression scenario red on the baseline, green at HEAD → no regression-baseline finding', !has(regRedBase, 'regression-not-reproduced') && !has(regRedBase, 'regression-baseline-missing'), regRedBase.errors)
+check('regression + critical own-claim scenario without a replay → scenario-replay-missing', msg(regRedBase, 'scenario-replay-missing').includes('reload.md') && !msg(regRedBase, 'scenario-replay-missing').includes('plain.md'), regRedBase.errors)
+const obs = (values) => ({ ...clean, observed: values })
+const replayOk = regClose([run(R, 1, BASE, clean), run(R, 0, undefined, obs({ 'C-7': '/organizations', 'A-1': 'tuple equal' })), run(R, 0, undefined, { ...obs({ 'C-7': '/organizations', 'A-1': 'tuple equal' }), replay: true }), run(P, 0, undefined, clean)])
+check('matching blind replay → no replay finding', !has(replayOk, 'scenario-replay-missing') && !has(replayOk, 'scenario-replay-mismatch'), replayOk.errors)
+const replayDiff = regClose([run(R, 1, BASE, clean), run(R, 0, undefined, obs({ 'C-7': '/organizations' })), run(R, 0, undefined, { ...obs({ 'C-7': '/dashboard' }), replay: true }), run(P, 0, undefined, clean)])
+check('replay observed a different value → scenario-replay-mismatch naming the key', msg(replayDiff, 'scenario-replay-mismatch').includes('C-7: executor "/organizations" vs replay "/dashboard"'), replayDiff.errors)
+const replayRed = regClose([run(R, 1, BASE, clean), run(R, 0, undefined, obs({ a: '1' })), run(R, 1, undefined, { ...obs({ a: '1' }), replay: true }), run(P, 0, undefined, clean)])
+check('replay red while executor green → scenario-replay-mismatch (verdicts differ)', msg(replayRed, 'scenario-replay-mismatch').includes('verdicts differ'), replayRed.errors)
+const replayBlind = regClose([run(R, 1, BASE, clean), run(R, 0, undefined, clean), run(R, 0, undefined, { ...clean, replay: true }), run(P, 0, undefined, clean)])
+check('receipts without observed values → scenario-replay-mismatch (nothing to compare)', msg(replayBlind, 'scenario-replay-mismatch').includes('no "observed"'), replayBlind.errors)
+check('non-critical own-claim scenario → no replay required', !msg(lintPlan(closePlan, popts({ specText: LC_SPEC, receipts: [run(R, 0, undefined, clean), run(P, 0, undefined, clean)], baselineOid: BASE })), 'scenario-replay-missing').includes('plain.md'))
+const noCounts = close([run(R, 0), run(P, 0, undefined, clean), { task_id: 'T-002', kind: 'probe', scenario: P, exit_code: 0 }])
+check('e2e run without console/network counts → e2e-receipt-incomplete (probe receipts exempt)', msg(noCounts, 'e2e-receipt-incomplete').includes('reload.md') && !msg(noCounts, 'e2e-receipt-incomplete').includes('plain.md'), noCounts.errors)
+const noisy = close([run(R, 0, undefined, { console_errors: 2, unexpected_http: 0 }), run(P, 0, undefined, clean)])
+check('passing e2e run with console errors and no noise_accepted → e2e-run-noise', msg(noisy, 'e2e-run-noise').includes('2 console errors'), noisy.errors)
+check('noise_accepted explains it → clean', !has(close([run(R, 0, undefined, { console_errors: 2, unexpected_http: 1, noise_accepted: 'favicon 404, pre-existing on main' }), run(P, 0, undefined, clean)]), 'e2e-run-noise'))
+check('failing run with errors → no e2e-run-noise (the red verdict already speaks)', !has(close([run(R, 1, undefined, { console_errors: 5, unexpected_http: 0 }), run(P, 0, undefined, clean)]), 'e2e-run-noise'))
+const oldNoise = lintPlan(closePlan, { ...popts({ receipts: [run(R, 0), run(P, 0)] }), packageDate: '2026-12-01' })
+check('grandfathered package: incomplete receipts are warnings', has(oldNoise, 'e2e-receipt-incomplete', 'warnings') && !has(oldNoise, 'e2e-receipt-incomplete'), oldNoise)
+
+const parsedRun = parseReceiptsJsonl('{"kind":"e2e","scenario":"s.md","exit_code":0,"replay":true,"observed":{"C-7":"/organizations","n":3,"ok":true,"deep":{"x":1}},"console_errors":0,"unexpected_http":2,"noise_accepted":"asserted 403s"}').receipts[0]
+check('receipts: replay, observed (flat values as strings), counts and noise_accepted parsed', parsedRun.replay === true && parsedRun.observed['C-7'] === '/organizations' && parsedRun.observed.n === '3' && parsedRun.observed.ok === 'true' && !('deep' in parsedRun.observed) && parsedRun.console_errors === 0 && parsedRun.unexpected_http === 2 && parsedRun.noise_accepted === 'asserted 403s', parsedRun)
 
 // ── host: packageDateOf, spec_guard_lint inputs, spec_guard_approve lint gate, metrics ─
 check('packageDateOf: nearest dated segment, archive suffix allowed', packageDateOf('/r/.vvoc/specs/archive/2026-12-05-p2-2026-12-06T1301Z/plan.xml') === '2026-12-05' && packageDateOf('/r/x') === undefined)

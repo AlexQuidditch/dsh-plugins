@@ -333,6 +333,16 @@ export interface ReceiptLike {
   ts?: string
   /** Actor-run receipts: a run of the pre-change code (before the package's first code commit). */
   baseline?: boolean
+  /** Actor-run receipts: the blind replay of a reviewer who got only the scenario, the app URL and the account. */
+  replay?: boolean
+  /** Actor-run receipts: the values the run observed, keyed by the scenario's case or step id. */
+  observed?: Record<string, string>
+  /** e2e receipts: console.error / window.onerror entries the run captured. */
+  console_errors?: number
+  /** e2e receipts: 4xx/5xx responses (and failed requests) the scenario does not assert. */
+  unexpected_http?: number
+  /** e2e receipts: why non-zero console_errors / unexpected_http are accepted on a passing run. */
+  noise_accepted?: string
 }
 
 /** Host-computed approval pin of one plan scenario file (scenario:<path> in approvals.json). */
@@ -2278,6 +2288,8 @@ export interface ScenarioIndexEntry {
   regressionOf: string[]
   /** Lifecycle variants the scenario exercises (reload, deep-link, …). */
   lifecycle: string[]
+  /** Phrases in the steps that leave the acting account to the runner ("any actor", "the kind that can see it"). */
+  vagueActor?: string[]
 }
 
 /** One reviews/coverage-gaps.xml GAP-NNN: a declared hole in the evidence, accepted by the operator. */
@@ -2317,9 +2329,20 @@ export function parseQualityGates(overlayText: string): QualityGates | undefined
   }
 }
 
+/**
+ * Phrases that let the runner choose who acts: a permissive actor makes a denial or a route
+ * decision pass vacuously. Matched in the scenario body before its Notes / Out of scope sections.
+ */
+const VAGUE_ACTOR_RE = /\b(?:(?:with|by|as|for|using|use|pick|choose|take|sign(?:ed)? in as|signed-in) (?:any|some|a suitable|an appropriate|whichever|whatever) (?:acting )?(?:actor|account|user|role|kind|persona|principal)s?|(?:the|an?) (?:acting )?(?:kind|actor|account|user|role) (?:that|which|who) (?:can|could|may) (?:see|access|open|reach|view|use) (?:it|this|that|them|the (?:page|route|url))|an? (?:actor|account|user|role) (?:that|who|with) (?:has|have|can get) (?:access|permission|rights)|(?:a|any) (?:privileged|permitted|eligible|authori[sz]ed) (?:actor|account|user|role)|whichever (?:actor|account|user|role|kind))\b/gi
+
+function vagueActorPhrases(text: string): string[] {
+  const body = text.split(/\n#{1,3} *(?:Out[- ]of[- ]scope|Notes)\b/i)[0]
+  return [...new Set([...body.matchAll(VAGUE_ACTOR_RE)].map((match) => match[0]))]
+}
+
 /** Parse a scenario markdown file's <scenario-guards> block into an index entry. */
 export function parseScenarioGuards(path: string, text: string): ScenarioIndexEntry {
-  const entry: ScenarioIndexEntry = { path: normalizeRepoPath(path), guarded: false, guards: [], critical: false, regressionOf: [], lifecycle: [] }
+  const entry: ScenarioIndexEntry = { path: normalizeRepoPath(path), guarded: false, guards: [], critical: false, regressionOf: [], lifecycle: [], vagueActor: vagueActorPhrases(text) }
   const xml = sectionText(text, 'scenario-guards')
   if (xml === undefined) return entry
   let root: XmlNode
@@ -2445,6 +2468,9 @@ function lintLifecycleMatrix(root: XmlNode, verdict: LintVerdict, enforce: boole
       push(verdict, enforce, 'lifecycle-matrix', `<lifecycle> does not answer <LC-${variant}>: name the scenario that exercises it in <covered-by> or give an <excluded> reason`)
       continue
     }
+    if (covered.length === 0 && childText(entry, 'proof') === '' && (childText(entry, 'accepted-by') === '' || childText(entry, 'revisit') === '')) {
+      push(verdict, enforce, 'lifecycle-exclusion-unproven', `<LC-${variant}> is excluded by argument only ("${excluded.slice(0, 80)}") — add <proof> (the test or probe that shows the variant cannot change the outcome; the plan must run it) or record the accepted risk with <accepted-by> and a <revisit> trigger`)
+    }
     checkScenarioRefs(verdict, `<LC-${variant}>`, covered, index, 'lifecycle-matrix')
     for (const path of covered) {
       const scenario = index?.find((candidate) => candidate.path === path)
@@ -2521,6 +2547,18 @@ function specScenarioObligations(spec: XmlNode): Array<{ path: string; why: stri
   return out
 }
 
+/** Test or scenario paths in a lifecycle <proof>: the plan must run them. */
+const PROOF_PATH_RE = /[\w@.-]+(?:\/[\w@.-]+)*\.(?:test|spec|e2e)\.[cm]?[jt]sx?|[\w@.-]+(?:\/[\w@.-]+)+\.md/g
+
+function packageIdOf(value: string): string {
+  return value.replace(/\/+$/, '').split('/').pop() ?? value
+}
+
+/** All text of an element and its descendants, space-joined. */
+function allText(node: XmlNode): string {
+  return [node.text ?? '', ...node.children.map(allText)].filter((part) => part !== '').join(' ')
+}
+
 const GAP_PHRASE_RE = /\b(?:no hard[- ]reload|without (?:a )?(?:hard[- ])?reload|no reload|not (?:re-?)?run|never (?:re-?)?run|not tested|untested|not covered|not exercised|not verified|(?<![0-9] )skipped)\b/i
 
 /**
@@ -2540,6 +2578,12 @@ function lintPlanRegressionGates(root: XmlNode, verdict: LintVerdict, status: st
   const spec = parseSpecText(options.specText)
   const planned = new Set(scenarioPathsOf(root))
   const index = options.scenarioIndex
+  const regressionOf = spec === undefined ? '' : childText(spec, 'regression-of')
+  // The plan's regression scenarios: planned scenarios whose header names the package this spec fixes.
+  const regressionScenarios = regressionOf === '' || index === undefined ? [] : index.filter((entry) => planned.has(entry.path)
+    && entry.regressionOf.some((value) => value.includes(packageIdOf(regressionOf)) || packageIdOf(regressionOf).includes(packageIdOf(value)))).map((entry) => entry.path)
+  // Scenarios that prove this package's own claims (spec obligations, regression scenarios): the critical ones get a blind replay.
+  const ownClaims = new Set([...(spec === undefined ? [] : specScenarioObligations(spec).map((entry) => entry.path)), ...regressionScenarios])
   const taskFiles = [...taskFilesOf(root).values()].flat()
   const specPaths = spec === undefined ? [] : specPathEntries(spec).map((entry) => normalizeRepoPath(entry.path))
 
@@ -2559,11 +2603,22 @@ function lintPlanRegressionGates(root: XmlNode, verdict: LintVerdict, status: st
       if (!planned.has(obligation.path)) push(verdict, strict, 'scenario-unplanned', `${obligation.why} is covered by ${obligation.path}, which no plan task names in <verification><scenario>`)
     }
     const regression = childText(spec, 'regression-of')
-    if (regression !== '' && index !== undefined) {
-      const id = regression.replace(/\/+$/, '').split('/').pop() ?? regression
-      const hasRegressionScenario = index.some((entry) => planned.has(entry.path) && entry.regressionOf.some((value) => value.includes(id) || id.includes(value.replace(/\/+$/, '').split('/').pop() ?? value)))
-      if (!hasRegressionScenario) push(verdict, strict, 'regression-scenario-missing', `spec fixes a regression of ${regression} but no plan scenario declares <scenario-guards><regression-of>${id}</regression-of> — the escaped scenario must become an executable gate`)
+    if (regression !== '' && index !== undefined && regressionScenarios.length === 0) {
+      push(verdict, strict, 'regression-scenario-missing', `spec fixes a regression of ${regression} but no plan scenario declares <scenario-guards><regression-of>${packageIdOf(regression)}</regression-of> — the escaped scenario must become an executable gate`)
     }
+    const planText = allText(root)
+    for (const entry of childrenOf(childAt(spec, 'lifecycle'))) {
+      const proof = childText(entry, 'proof')
+      for (const token of proof.match(PROOF_PATH_RE) ?? []) {
+        if (!planText.includes(normalizeRepoPath(token))) push(verdict, strict, 'lifecycle-proof-unplanned', `spec <${entry.name}><proof> names ${token}, which no plan task runs — an exclusion proof that never runs proves nothing`)
+      }
+    }
+  }
+
+  for (const scenario of (index ?? []).filter((entry) => planned.has(entry.path) && (entry.vagueActor ?? []).length > 0)) {
+    const message = `scenario ${scenario.path} leaves the acting account to the runner (${(scenario.vagueActor ?? []).slice(0, 3).map((phrase) => `"${phrase}"`).join(', ')}) — name the exact actor and account per step or URL; a more permissive actor makes a route or denial check pass vacuously`
+    if (scenario.critical) push(verdict, strict, 'scenario-vague-actor', message)
+    else verdict.warnings.push({ rule: 'scenario-vague-actor', message })
   }
 
   if (options.lessonIndex !== undefined) {
@@ -2603,6 +2658,36 @@ function lintPlanRegressionGates(root: XmlNode, verdict: LintVerdict, status: st
     const lastHead = atHead[atHead.length - 1]
     const lastBaseline = atBaseline[atBaseline.length - 1]
     const critical = index?.find((entry) => entry.path === path)?.critical === true
+    if (regressionScenarios.includes(path)) {
+      if (lastBaseline === undefined) push(verdict, strict, 'regression-baseline-missing', `regression scenario ${path} has no baseline run — run it on the unfixed code (receipt with baseline: true) and show it fails: a scenario never seen red has not been shown to catch the regression`)
+      else if (lastBaseline.exit_code === 0) push(verdict, strict, 'regression-not-reproduced', `regression scenario ${path} passed on the baseline, where the defect still is — it does not catch the regression; strengthen the scenario until it fails on the unfixed code, then fix the code`)
+    }
+    const lastExecutor = [...atHead].reverse().find((receipt) => receipt.replay !== true)
+    const lastReplay = [...atHead].reverse().find((receipt) => receipt.replay === true)
+    if (critical && ownClaims.has(path)) {
+      if (lastReplay === undefined) {
+        push(verdict, strict, 'scenario-replay-missing', `critical scenario ${path} proves this package's own claim but has no blind replay — a reviewer runs it from the scenario, the app URL and the account alone (not the executor's report) and appends a receipt with "replay": true and "observed"`)
+      } else {
+        const disagreement: string[] = []
+        if (lastExecutor !== undefined && (lastExecutor.exit_code === 0) !== (lastReplay.exit_code === 0)) disagreement.push(`verdicts differ (executor exit ${lastExecutor.exit_code}, replay exit ${lastReplay.exit_code})`)
+        const mine = lastExecutor?.observed
+        const theirs = lastReplay.observed
+        if (mine === undefined || theirs === undefined) disagreement.push(`${mine === undefined ? 'the executor' : 'the replay'} receipt has no "observed" values to compare`)
+        else {
+          for (const key of Object.keys(mine).filter((name) => name in theirs && mine[name] !== theirs[name])) disagreement.push(`${key}: executor "${mine[key]}" vs replay "${theirs[key]}"`)
+        }
+        if (disagreement.length > 0) push(verdict, strict, 'scenario-replay-mismatch', `scenario ${path}: the blind replay does not confirm the executor's run — ${disagreement.slice(0, 4).join('; ')}; one of the runs did not do what the scenario says`)
+      }
+    }
+    for (const receipt of [lastExecutor, lastReplay]) {
+      if (receipt === undefined || (receipt.kind ?? '').toLowerCase() !== 'e2e') continue
+      const who = receipt.replay === true ? 'replay' : 'run'
+      if (typeof receipt.console_errors !== 'number' || typeof receipt.unexpected_http !== 'number') {
+        push(verdict, strict, 'e2e-receipt-incomplete', `the last e2e ${who} of ${path} records no console_errors / unexpected_http counts — every browser run captures the console and the network and reports both, 0 included`)
+      } else if (receipt.exit_code === 0 && (receipt.console_errors > 0 || receipt.unexpected_http > 0) && (receipt.noise_accepted ?? '').trim() === '') {
+        push(verdict, strict, 'e2e-run-noise', `the last e2e ${who} of ${path} passed with ${receipt.console_errors} console errors and ${receipt.unexpected_http} unexpected HTTP failures — explain each in noise_accepted (pre-existing, asserted elsewhere) or treat the run as failed`)
+      }
+    }
     if (critical && atBaseline.length === 0) {
       verdict.warnings.push({ rule: 'critical-baseline-missing', message: `critical scenario ${path} has no baseline run (receipt with baseline: true, before the package's first code commit) — a HEAD failure cannot be told apart from a pre-existing one` })
     }

@@ -207,6 +207,19 @@ function topLevelStatus(root) {
  * the writer, not needed here. Malformed lines are reported so the host can
  * surface a `receipt-malformed` warning instead of failing the whole verdict.
  */
+/** A receipt's observed values as strings; undefined unless a non-empty flat object. */
+function observedOf(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+        return undefined;
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+        if (['string', 'number', 'boolean'].includes(typeof entry))
+            out[key] = String(entry);
+        else if (entry === null)
+            out[key] = 'null';
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
 export function parseReceiptsJsonl(text) {
     const receipts = [];
     const malformed = [];
@@ -230,6 +243,11 @@ export function parseReceiptsJsonl(text) {
                 ...(typeof record.scenario === 'string' ? { scenario: record.scenario } : {}),
                 ...(typeof record.ts === 'string' ? { ts: record.ts } : {}),
                 ...(record.baseline === true ? { baseline: true } : {}),
+                ...(record.replay === true ? { replay: true } : {}),
+                ...(observedOf(record.observed) !== undefined ? { observed: observedOf(record.observed) } : {}),
+                ...(typeof record.console_errors === 'number' ? { console_errors: record.console_errors } : {}),
+                ...(typeof record.unexpected_http === 'number' ? { unexpected_http: record.unexpected_http } : {}),
+                ...(typeof record.noise_accepted === 'string' ? { noise_accepted: record.noise_accepted } : {}),
             });
         }
         catch (error) {

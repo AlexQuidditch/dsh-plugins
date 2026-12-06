@@ -181,6 +181,16 @@ export interface ReceiptLike {
     ts?: string;
     /** Actor-run receipts: a run of the pre-change code (before the package's first code commit). */
     baseline?: boolean;
+    /** Actor-run receipts: the blind replay of a reviewer who got only the scenario, the app URL and the account. */
+    replay?: boolean;
+    /** Actor-run receipts: the values the run observed, keyed by the scenario's case or step id. */
+    observed?: Record<string, string>;
+    /** e2e receipts: console.error / window.onerror entries the run captured. */
+    console_errors?: number;
+    /** e2e receipts: 4xx/5xx responses (and failed requests) the scenario does not assert. */
+    unexpected_http?: number;
+    /** e2e receipts: why non-zero console_errors / unexpected_http are accepted on a passing run. */
+    noise_accepted?: string;
 }
 /** Host-computed approval pin of one plan scenario file (scenario:<path> in approvals.json). */
 export interface ScenarioPin {
@@ -384,6 +394,8 @@ export interface ScenarioIndexEntry {
     regressionOf: string[];
     /** Lifecycle variants the scenario exercises (reload, deep-link, …). */
     lifecycle: string[];
+    /** Phrases in the steps that leave the acting account to the runner ("any actor", "the kind that can see it"). */
+    vagueActor?: string[];
 }
 /** One reviews/coverage-gaps.xml GAP-NNN: a declared hole in the evidence, accepted by the operator. */
 export interface CoverageGap {

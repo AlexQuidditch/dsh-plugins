@@ -374,6 +374,17 @@ function topLevelStatus(root: XmlNode): string | undefined {
  * the writer, not needed here. Malformed lines are reported so the host can
  * surface a `receipt-malformed` warning instead of failing the whole verdict.
  */
+/** A receipt's observed values as strings; undefined unless a non-empty flat object. */
+function observedOf(value: unknown): Record<string, string> | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const out: Record<string, string> = {}
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (['string', 'number', 'boolean'].includes(typeof entry)) out[key] = String(entry)
+    else if (entry === null) out[key] = 'null'
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+
 export function parseReceiptsJsonl(text: string): {
   receipts: ReceiptLike[]
   malformed: Array<{ line: number; error: string }>
@@ -398,6 +409,11 @@ export function parseReceiptsJsonl(text: string): {
         ...(typeof record.scenario === 'string' ? { scenario: record.scenario } : {}),
         ...(typeof record.ts === 'string' ? { ts: record.ts } : {}),
         ...(record.baseline === true ? { baseline: true } : {}),
+        ...(record.replay === true ? { replay: true } : {}),
+        ...(observedOf(record.observed) !== undefined ? { observed: observedOf(record.observed) } : {}),
+        ...(typeof record.console_errors === 'number' ? { console_errors: record.console_errors } : {}),
+        ...(typeof record.unexpected_http === 'number' ? { unexpected_http: record.unexpected_http } : {}),
+        ...(typeof record.noise_accepted === 'string' ? { noise_accepted: record.noise_accepted } : {}),
       })
     } catch (error) {
       malformed.push({ line: index + 1, error: error instanceof Error ? error.message : String(error) })
