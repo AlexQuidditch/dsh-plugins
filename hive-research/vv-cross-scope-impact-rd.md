@@ -2517,3 +2517,184 @@ After the user's restart, the same dry-run was replayed through the live MCP too
 
 The full vv-spec flow now runs clean live end-to-end, and the two defects the first dry-run
 exposed are fixed and confirmed in the live host.
+
+---
+
+## 38. The .vue blind spot — three defects found by the first real pipeline run
+
+The first real cross-scope run reported: "Blind spot census (.vue): TS-census does not see
+Vue SFC. Grep-verified supplement (marked grep-verified, not host-computed): hub/ui.vue:32
+runtime-imports EXAMINATION_TAXONOMY_MANAGE → cover-in-plan." That workaround was a symptom
+of three distinct defects, all in the same "the census under-reports and the executor pays"
+family. All three are fixed.
+
+**A. `.vue` was invisible to the census.** `src/**/*.vue` sat in the package tsconfig
+`include`, but `ts.createProgram` drops unknown extensions silently — so the census claimed
+zero consumers for a symbol a component import-gated. Foundation has 342 SFCs (281 under
+src/frontend); the live spec's own symbol is one of them (`hub/ui.vue:32`).
+Fix: admit SFCs as roots via `ts.parseJsonConfigFileContent(extraFileExtensions)` (so
+`include`/`exclude` are still honored), mask each file down to its `<script>` block with
+line positions preserved, and set `allowNonTsExtensions` — the only switch that keeps a
+`.vue` root in the program. Verified on the real spec: `S-FE-PAGES-EXAMINATIONS` hard=1 via
+`hub/ui.vue` runtime-import, with the true import line. Backend fan-out is unchanged (the
+foundation witness is still exactly 10 scopes), so this only ADDS what was missing.
+
+**B. `src/frontend` collapsed into one scope.** `scopeForFile` returned `S-PKG-FRONTEND` for
+every frontend file, so 281 SFCs across 45 features / 32 widgets / 15 pages / 22 entities
+counted as ONE consumer. The fan-out gate counts distinct scopes, so a ten-component
+cascade could never fire. Fix: partition src/frontend as `S-FE-<AREA>-<FEATURE>` (area
+prefix keeps colliding names like features/calendar vs pages/calendar apart). Verified: a
+catalog-wide deletion now reports 5 distinct scopes where v1 reported 1.
+
+**C. GRACE split wrapped invariants.** 533 of 718 invariant blocks wrap one guarantee over
+several lines; the parser emitted one entry per LINE, so a wrapped sentence became several
+fragments. The live `spec_guard_invariant_tests` run produced IV-001 ending mid-sentence
+with "...keeps" — a property that no test could ever discharge, i.e. an obligation guaranteed
+to rot. Fix: a non-bullet line continues the current bullet. Verified on
+education-permission-resolvers.ts: 10 whole invariants, all ending in punctuation.
+
+**D (found while fixing C). Legacy GRACE dialect was unreadable.** 168 `.vue` files use
+`MODULE_CONTRACT:` / `MODULE_MAP:` with no `END_*` markers. Requiring an end marker made
+them report zero invariants and zero contract — the same asymmetry that hid their imports.
+Fix: a section runs until its END marker, the next section header, or the end of the header
+comment / start of markup (`-->`, `<script`, `<template`, `<style`). The markup terminator
+matters: without it the block swallowed `<script setup>` code as if it were guarantees.
+Verified across all 342 SFCs: 231 contracts parsed (was ~130), 467 invariants, 0 fragments.
+
+**Honest scope of the SFC fix.** Imports are the census edge definition, so a symbol used
+only inside a template interpolation, without an `<script>` import, stays invisible — that
+is a real residual surface and the skill now says to declare it. An SFC with no usable
+`<script>` is reported through a new digested-adjacent `coverage` field rather than being
+silently read as "no consumer"; `coverage` is output, not a pass. A tsconfig that omits
+`**/*.vue` from `include` still yields no SFC roots (the include list remains the switch).
+`resolutionStrategy` is now `injected-resolver+single-file-component` and SCHEMA_VERSION is
+2, so a v1 digest can never be confused with a v2 digest at the same OID — the analyzer
+changed, therefore every prior digest is honestly stale rather than silently wrong.
+
+Tests: 113 unit tests pass (P1 17, P3 11, P4 13, amend 7, v2census 6, grace 17, invariant
+12, vue 30), census acceptance PASS (determinism, lifecycle, writable-clone fallback,
+witness), demo green. `e2e-relative-path.mjs` pointed at
+`.vvoc/specs/2026-11-07-schools-widget-unification/`, which has since moved under `archive/`
+with a timestamp suffix; the path is corrected and the test passes again.
+
+---
+
+## 39. GRACE inventory after the parser was fixed (what is actually there)
+
+Once the parser stopped lying, the corpus could be measured for the first time.
+
+**Coverage.** 2245 files carry GRACE (2028 .ts, 230 .vue) out of ~342 SFCs; 719 files have
+invariants. After the four dialect fixes: **0 files parse to nothing** (11 before),
+purpose recovered for 2245/2245, **4450 invariants**, 10206 MODULE_MAP entries.
+
+**Dialects.** canonical `START_*/END_*` 1950; legacy bare header 306 (206 .ts, 100 .vue);
+`START_` without `END_` 2. Three sub-shapes only showed up against the real repo, and each
+one had parsed to nothing before the fix:
+- closer on the header line (`<!-- START_MODULE_CONTRACT -->`) — body emptied;
+- header and body on ONE line (`<!-- START_MODULE_CONTRACT: PURPOSE: ... -->`) — 11 files;
+- dash-style MODULE_MAP entries (`Name - description`) instead of `=> Name` — 24 files.
+
+**Invariant classes.** behavioral 3675 (83%), reference-ban 527, import-ban 248. So the
+overwhelming majority cannot be checked by reading the file: they need an executable test.
+
+**Wrapped guarantees.** 714 files write one guarantee across several lines. Before the fix
+each continuation line became its own invariant, which is why the live run produced an
+obligation ending mid-word ("...keeps").
+
+**Multi-rule entries.** 149 invariants exceed 600 characters and contain 3-4 sentences. These
+are not one guarantee but several bundled into one bullet, i.e. a single obligation that a
+single test cannot honestly discharge. This is a content-quality signal, not a parser bug.
+
+**MODULE_MAP integrity — the reassuring number.** Of 1664 files with a parsed map, **1660
+have every mapped name still declared in the file**. The 4 exceptions are stale documentation
+of renames (a component mapped as `EditorComponent` whose `defineOptions` name is now
+`WhiteboardEditor`) plus one wrong path in the probe. So the map is NOT rotting. An earlier
+measurement of "151 of 219 legacy files mismatch" was a FALSE ALARM: it compared the map
+against the TS public surface, and GRACE maps legitimately include non-exported internal
+symbols (`assertBillingScope` in billing.controller.ts is a module-local function). Comparing
+against declarations, not exports, removes the noise. This distinction matters for anyone
+tempted to turn the map check into a hard gate: as an export check it would have reported 151
+false failures out of 219.
+
+**Legacy dialect is not decayed.** 120 of the 306 legacy files were touched in the last 30
+days — the dialect is still being written, so it cannot be treated as an archaeological fix.
+It has to be either migrated or permanently supported, and the parser now supports it.
+
+---
+
+## 40. Full GRACE fix package (not a minimal patch)
+
+A minimal fix leaves the rest of the debt to be discovered mid-task. This is the complete
+package: every machine-checkable promise GRACE makes is detected, gated, and remediable.
+
+**1. Every promise becomes a rule (`auditGraceFile`).** Each rule maps to one sentence in
+`.agents/shared/grace-markup-spec.md`, and each was found violated in the real corpus:
+
+| rule | promise | findings | files |
+|---|---|---|---|
+| `unpaired-marker` | START_X/END_X pair | 255 | 112 |
+| `use-case-shape` | AAG `Actor -> Action -> Goal` | 346 | 147 |
+| `complexity-missing` | every function contract has COMPLEXITY_SCORE | 258 | 81 |
+| `invariant-multi-rule` | one guarantee per bullet | 113 | 56 |
+| `complexity-blocks` | score > 7 ⇒ block markers mandatory | 2 | 1 |
+| `module-map-drift` | map matches the file's surface | on demand | — |
+| `module-map-missing` | a file with exports has a map | on demand | — |
+
+**2. Baseline ratchet, so the gate is usable today.** Failing on ~1000 pre-existing
+violations would get the gate switched off within a day. `.vvoc/grace-baseline.json` records
+today's keys via an explicit `mode=accept`; only NEW violations fail. Two deliberate
+asymmetries: a regression is never auto-accepted (blessing new debt on the first run would
+make the gate meaningless), and pruning is automatic (a fixed file drops out, so debt cannot
+silently return). Verified on the real scope: 790 findings across 294 files baselined,
+**0 false regressions** against its own baseline.
+
+**3. Module-map drift was disabled by its own bug.** The drift check searched the raw text
+for the symbol, so a map entry satisfied its own check through the line that declared it — a
+self-fulfilling match that reported nothing. Fixed by searching only the code region (GRACE
+comment lines removed). This is why the earlier "0 real rot in 1664 files" had to be
+re-verified rather than trusted.
+
+**4. A false-alarm guard that matters more than the rule.** The first drift measurement said
+"151 of 219 legacy files mismatch" — a catastrophic-looking number. It was an artefact of
+comparing the map against the TS *public surface*: GRACE legitimately documents non-exported
+internal symbols (`assertBillingScope` in billing.controller.ts is module-local). Against
+declarations, real rot is 4 files, and those are stale documentation of renames. **As an
+export check this rule would have produced 151 false failures out of 219** — recorded because
+it is exactly the mistake to repeat when hardening the rule later.
+
+**5. Blocking budget for behavioral obligations.** The earlier change made every pending
+obligation a hard error. Correct per item, wrong in aggregate: one shared-symbol change
+surfaces ~33 behavioral invariants and 3675 exist repo-wide. `maxBlockingInvariantObligations`
+(default 5) keeps load-bearing obligations blocking while the remainder stay listed as
+`unverified-invariant-budget` warnings with their ids — visible, never dropped. 0 makes them
+advisory.
+
+**6. Legacy dialect: normalize-on-touch, not mass migration.** 306 files (120 edited in the
+last 30 days) still use bare `MODULE_CONTRACT:`. Mass migration is a large risky edit for zero
+algorithmic gain — the parser reads both. `normalizeLegacyGraceHeader` rewrites markers only
+when a task already touches the file: +2 marker lines per section, content lines never moved,
+idempotent. Validated across **all 304 legacy files: 303 clean on the first pass**; the single
+outlier is correct behaviour (a file with 5 contracts + 6 maps legitimately gains 11 marker
+lines, all pairs balanced).
+
+Three traps found while building the normalizer, each a real corruption risk:
+- a generic `[A-Z_]+:` terminator ended a section after its FIRST line, because contract
+  FIELDS (PURPOSE/SCOPE/INPUT/OUTPUT) are upper-case too;
+- `KEYWORDS_MODULE` / `LINKS_TO_MODULE` look like headers but are contract FIELDS, so
+  treating them as terminators split a contract in half;
+- `KEY_USE_CASES` belongs to a neighbouring convention and must terminate the map, or the
+  migration swallows it.
+
+**7. Wired into the pipeline, not just available.** vv-spec requires a `mode=audit` pass on
+touched GRACE files (a regression is a spec defect, not an execute cleanup task); vv-review
+states the blocking budget and forbids using `mode=accept` to silence a regression the change
+itself introduced.
+
+Tests: **158** (P1 17, P3 11, P4 13, amend 7, v2census 6, grace 17, graceaudit 39,
+invariant 18, vue 30) plus census acceptance, demo, and the relative-path E2E.
+
+**Residual, stated honestly.** `invariant-multi-rule` and `use-case-shape` are advisory
+documentation-quality signals, never gates. Behavioral invariants still need tests written by
+an agent or human; the budget makes that survivable, it does not author them. The 4 stale-map
+files stay as documentation debt on purpose: they describe renames that already happened, so
+the fix is a one-line map edit whenever someone touches those files.

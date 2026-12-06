@@ -113,7 +113,13 @@ function assertShape(output) {
   assert.match(output.resolvedOid, /^[0-9a-f]{40}$/)
   assert.equal(output.analyzer.name, 'typescript')
   assert.match(output.analyzer.version, /^\d+\.\d+\.\d+/, 'analyzer.version must be an exact ts.version (no caret)')
-  assert.equal(output.resolutionStrategy, 'injected-resolver')
+  // The strategy names the resolver AND the SFC capability: a v1 census (which could not see
+  // .vue consumers) must never be mistaken for a v2 one at the same OID.
+  assert.equal(output.resolutionStrategy, 'injected-resolver+single-file-component')
+  assert.ok(
+    Array.isArray(output.coverage),
+    'coverage must be present so an unscanned .vue root is reported, never silently counted as no consumer',
+  )
   assert.equal(output.resolvedOid, 'a2c3ad5d8bd12ca32910c6db5537096803c8cdd9')
   for (const scope of output.perScope) {
     assert.equal(scope.hardCount, scope.edges.length)

@@ -25,21 +25,21 @@
   "output": {
     "type": "object",
     "additionalProperties": false,
-    "required": ["resolvedOid", "analyzer", "resolutionStrategy", "perScope", "outputDigest"],
+    "required": ["resolvedOid", "analyzer", "resolutionStrategy", "perScope", "outputDigest", "coverage"],
     "properties": {
       "resolvedOid": { "type": "string", "description": "git rev-parse of baselineRef (not the spelled ref)." },
       "analyzer": {
         "type": "object", "additionalProperties": false, "required": ["name", "version"],
         "properties": { "name": { "const": "typescript" }, "version": { "type": "string", "description": "Exact ts.version, no caret. Part of the digest: a version change alters edges." } }
       },
-      "resolutionStrategy": { "type": "string", "description": "How @foundation/* workspace links were materialized (mirrored-pnpm-links | injected-resolver). Part of the digest. Wholesale live-node_modules symlink is FORBIDDEN (breaks ref-pinning)." },
+      "resolutionStrategy": { "type": "string", "description": "How @foundation/* workspace links were materialized AND whether SFC consumers are included (mirrored-pnpm-links | injected-resolver+single-file-component). Part of the digest. Wholesale live-node_modules symlink is FORBIDDEN (breaks ref-pinning)." },
       "perScope": {
         "type": "array",
         "description": "Production consumer scopes (owner scope excluded; test/generated excluded from fan-out).",
         "items": {
           "type": "object", "additionalProperties": false, "required": ["scope", "files", "edges", "hardCount"],
           "properties": {
-            "scope": { "type": "string", "description": "First segment under src/backend; src/db→S-DB, src/contracts→S-CONTRACTS, other src/<seg>→S-PKG-<SEG>." },
+            "scope": { "type": "string", "description": "src/backend/<seg>→<seg>; src/db→S-DB; src/contracts→S-CONTRACTS; src/frontend/<area>/<feature>→S-FE-<AREA>-<FEATURE>; src/frontend/<area>→S-FE-<AREA>; src/frontend/<file>→S-FE-ROOT; other src/<seg>→S-PKG-<SEG>. Frontend is partitioned by area+feature because the fan-out gate counts DISTINCT scopes: collapsing src/frontend into one scope silently disables the gate for a ten-component cascade." },
             "files": { "type": "array", "items": { "type": "string" }, "description": "Repo-relative paths (sorted, no ref prefix, NO line) of files with >=1 hard edge. NOT all files in the scope." },
             "edges": {
               "type": "array",
@@ -63,17 +63,36 @@
         "description": "Test/generated edges (reported, NOT threshold-driving). Requires building the program from an explicit file list including tests, since the domain tsconfig excludes them.",
         "items": { "type": "object" }
       },
-      "outputDigest": { "type": "string", "description": "sha256 of the canonical JSON form (§14.3): {schemaVersion, analyzer, resolutionStrategy, resolvedOid, scopeDir, ownerScope, sortedDeletedSymbols, sortedDeletedPaths, sortedRenamedPairs, perScope}. Code-point sort; canonical JSON (sorted keys, no whitespace, fixed escaping); schemaVersion bump invalidates prior digests." }
+      "outputDigest": { "type": "string", "description": "sha256 of the canonical JSON form (§14.3): {schemaVersion, analyzer, resolutionStrategy, resolvedOid, scopeDir, ownerScope, sortedDeletedSymbols, sortedDeletedPaths, sortedRenamedPairs, perScope}. Code-point sort; canonical JSON (sorted keys, no whitespace, fixed escaping); schemaVersion bump invalidates prior digests. schemaVersion 2 adds SFC (.vue) consumers and the area+feature frontend partition, so a v1 digest can never be mistaken for a v2 digest at the same OID." },
+      "coverage": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Coverage caveats the caller MUST surface. Key cases: a .vue root whose <script> block is missing or unterminated cannot be compiled, and a gitlink (submodule) that was not scanned; a zero consumer count for either is NOT evidence of no consumer. Not digested (it describes the analyzer run, not the edge set)."
+      },
+      "submodules": {
+        "type": "array",
+        "items": { "type": "string" },
+        "description": "Gitlink paths (mode 160000) at resolvedOid. Empty only when input.includeSubmodules is false."
+      },
+      "submoduleScan": {
+        "type": "array",
+        "description": "Per-gitlink text probe. status: scanned | unpopulated | oid-missing | not-probed | grep-failed. A scanned gitlink carries hits {file (submodule-relative), line, symbol, advisory} from a word-bounded fixed-string `git grep` for every census target symbol at the gitlink's pinned OID (deleted-path import specifiers are not probed). Text evidence, not typed edges: never merged into perScope, never digested, so it cannot move an approved digest. Every non-scanned status is also reported in coverage as NOT SCANNED.",
+        "items": {
+          "type": "object",
+          "required": ["path", "oid", "status", "hits", "truncated"]
+        }
+      }
     }
   },
   "semantics": {
-    "materialization": "git worktree add --detach <uniqueTmp> <resolvedOid>. Worktree has ONLY tracked files (no node_modules). Mirror pnpm per-entry RELATIVE symlinks into the worktree OR inject a resolver mapping @foundation/<pkg>/<sub> → <worktree>/packages/platform/<pkg>/<sub> from pnpm-workspace.yaml globs. FORBID symlinking the live checkout node_modules wholesale (resolves to LIVE tree, breaks ref-pinning). lib.es*.d.ts comes from the host typescript install. projects/* are gitlinks (worktree empty — v1 submodule deferral); packages/platform/* are main-repo trees (present).",
+    "materialization": "git worktree add --detach <uniqueTmp> <resolvedOid>. Worktree has ONLY tracked files (no node_modules). Mirror pnpm per-entry RELATIVE symlinks into the worktree OR inject a resolver mapping @foundation/<pkg>/<sub> → <worktree>/packages/platform/<pkg>/<sub> from pnpm-workspace.yaml globs. FORBID symlinking the live checkout node_modules wholesale (resolves to LIVE tree, breaks ref-pinning). lib.es*.d.ts comes from the host typescript install. projects/* are gitlinks (worktree empty: the TS program never sees submodule files; see output.submoduleScan for the text probe that covers them); packages/platform/* are main-repo trees (present).",
     "resolution": "ts.createProgram with the worktree tsconfig (moduleResolution: bundler honored). Named-binding extraction, barrel re-export traversal (export * from), workspace package.json export-map subpaths.",
     "diUsage": "runtime-import = a reference in a non-elided value position OR a parameter/property type of a DECORATED class when emitDecoratorMetadata is on (Nest DI injects via constructor-param type annotations — a RUNTIME edge, not type-only). type-import = import type / elided type-only reference. Fixture: examinations/exam.controller.ts = runtime-import.",
     "edgeKindPrecedence": "schema-barrel = deleted symbol declared under db/schemas (Drizzle table); contract-barrel = deleted symbol under contracts (oRPC slice). Barrel kind takes precedence over runtime-import by declaring-module path origin.",
     "hostEngineSplit": "The HOST recomputes the census and passes censusDigest/censusStale into SpecLintOptions (like §K currentSha256). lint ONLY compares; it never re-runs the census (purity invariant lint.ts:183-184).",
     "lifecycle": "Unique tmp dir per run; try/finally with git worktree remove --force + git worktree prune; per-repo lock keyed by (resolvedOid, scopeDir) for concurrent spec/plan/pre-flight runs.",
     "perfCache": "createProgram ~2s / getTypeChecker ~0.5s over the domain (measured); ~10-30s per full run. Cache output by (resolvedOid, deletedSet, scopeDir, tsVersion, resolutionStrategy). stale-impact needs two programs (baseline + current).",
+    "singleFileComponent": "`.vue` files are compiled by masking the file down to its <script> block(s) with line positions preserved, and are admitted as program roots via ts.parseJsonConfigFileContent(extraFileExtensions) + allowNonTsExtensions. Consequences the caller must know: template-only expressions are NOT edges (a component that uses a symbol only inside a template interpolation, without importing it in <script>, is invisible — imports are the census edge definition, not runtime usage); `<style>` is ignored; an SFC with no usable <script> is reported through output.coverage and must not be read as \"no consumer\"; and a tsconfig that omits `**/*.vue` from `include` still yields no SFC roots, so the tsconfig include list remains the coverage switch.",
     "acceptance": "Witness assertion (qualitative, robust): examinations ∈ runtime-import consumers of SchoolAuthorizationService at af92a878^ (DI constructor-param edge). Exact production scope/file count is census-tool-derived (symbol-only ≈5 scopes / 6 import-binding files), NOT a grep mention count. Full deletion surface via deletedPaths captures barrel consumers."
   }
 }

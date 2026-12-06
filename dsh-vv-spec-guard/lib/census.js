@@ -65,9 +65,19 @@ import ts from 'typescript';
 /* -------------------------------------------------------------------------- */
 /* Constants                                                                  */
 /* -------------------------------------------------------------------------- */
-const SCHEMA_VERSION = 1;
-const RESOLUTION_STRATEGY = 'injected-resolver';
+const SCHEMA_VERSION = 2;
+/**
+ * Version 2: Vue SFC consumers are census-visible. `single-file-component` records that the
+ * program includes .vue files whose <script> block was masked into TS positions, and that
+ * src/frontend partitions into area+feature scopes. It is part of the digest, so a v1 census
+ * and a v2 census of the same OID can never be mistaken for each other.
+ */
+const RESOLUTION_STRATEGY = 'injected-resolver+single-file-component';
 const TEMP_PREFIX = 'dsh-spec-census-';
+/** Upper bound on reported probe hits per submodule; the rest is flagged `truncated`. */
+const SUBMODULE_HIT_CAP = 200;
+/** Source files the census compiles: TS family plus Vue SFCs (masked to their <script>). */
+const SOURCE_FILE_RE = /\.(?:ts|tsx|vue)$/;
 const HARD_EDGE_KINDS = new Set([
     'runtime-import',
     'type-import',
@@ -260,13 +270,17 @@ function runCensusAnalysis(worktreeRoot, scopeDir, oid, input) {
     const rootNames = new Set(context.rootNames);
     for (const relPath of [...deletedPaths, ...renamedFromPaths]) {
         const absolute = path.join(worktreeRoot, relPath);
-        if (/\.(?:ts|tsx)$/.test(absolute))
+        if (SOURCE_FILE_RE.test(absolute))
             rootNames.add(absolute);
     }
     const packages = collectWorkspacePackages(worktreeRoot);
     const resolver = createInjectedResolver(worktreeRoot, packages);
     const host = createInjectedHost(context.options, resolver);
-    const program = ts.createProgram({ rootNames: [...rootNames].sort(codePointCompare), options: context.options, host });
+    // allowNonTsExtensions is not in the public CompilerOptions typings, but it is the only
+    // supported switch that keeps a `.vue` root in the program (without it TS drops the file
+    // silently and the census under-reports consumers).
+    const options = { ...context.options, allowNonTsExtensions: true };
+    const program = ts.createProgram({ rootNames: [...rootNames].sort(codePointCompare), options, host });
     const checker = program.getTypeChecker();
     const targets = collectTargets(program, checker, worktreeRoot, scopeDir, input, deletedPaths, renamedFromPaths);
     const emitDecoratorMetadata = context.options.emitDecoratorMetadata === true;
@@ -340,7 +354,9 @@ function runCensusAnalysis(worktreeRoot, scopeDir, oid, input) {
     const transitive = (input.transitiveDepth ?? 0) > 0
         ? collectTransitiveEdges(program, worktreeRoot, scopeDir, consumerFiles, input.transitiveDepth ?? 1)
         : [];
-    const submodules = input.includeSubmodules === true ? detectSubmodules(input.repoRoot, oid) : [];
+    const gitlinks = input.includeSubmodules === false ? [] : detectSubmodules(input.repoRoot, oid);
+    const probeSymbols = uniqueSorted([...targets.keys()]);
+    const submoduleScan = gitlinks.map((gitlink) => scanSubmodule(input.repoRoot, gitlink, probeSymbols));
     return {
         resolvedOid: oid,
         analyzer: { name: 'typescript', version: ts.version },
@@ -348,10 +364,33 @@ function runCensusAnalysis(worktreeRoot, scopeDir, oid, input) {
         perScope,
         advisory: advisoryEdges,
         outputDigest: sha256Hex(canonicalJson(digestPayload)),
+        coverage: [
+            ...describeCoverage(program, [...rootNames]),
+            ...describeSubmoduleCoverage(submoduleScan, probeSymbols, input.includeSubmodules === false),
+        ],
         weightedFanout,
         transitive,
-        submodules,
+        submodules: gitlinks.map((gitlink) => gitlink.path),
+        submoduleScan,
     };
+}
+/**
+ * Report what the program did NOT cover, so a zero consumer count is never mistaken for
+ * proof. Only SFC roots can silently drop out (a `<script>`-less or unterminated file); TS
+ * files are either in the program or reported as a resolve failure the caller already sees.
+ */
+function describeCoverage(program, declaredRoots) {
+    const loaded = new Set(program.getSourceFiles().map((file) => path.resolve(file.fileName)));
+    const sfcRoots = declaredRoots.filter((root) => root.endsWith('.vue'));
+    if (sfcRoots.length === 0)
+        return [];
+    const unloaded = sfcRoots.filter((root) => !loaded.has(path.resolve(root)));
+    if (unloaded.length === 0)
+        return [`single-file-component: ${sfcRoots.length} .vue roots compiled (script block masked, template ignored)`];
+    return [
+        `single-file-component: ${sfcRoots.length - unloaded.length}/${sfcRoots.length} .vue roots compiled`,
+        `unscanned .vue roots (no usable <script> block): ${unloaded.length} — a zero count for these files is NOT evidence of no consumer`,
+    ];
 }
 /** Follow-up #4: bounded transitive pass — files that import a direct consumer file. */
 function collectTransitiveEdges(program, worktreeRoot, scopeDir, consumerFiles, depth) {
@@ -404,21 +443,133 @@ function resolveModuleFile(worktreeRoot, scopeDir, fromFile, specifier) {
     }
     return undefined;
 }
-/** Follow-up #4: detect gitlink (submodule) paths at the ref via git ls-tree. */
+/** Detect gitlink (submodule) entries at the ref via git ls-tree: mode 160000, the pinned OID. */
 function detectSubmodules(repoRoot, oid) {
     const result = spawnSync('git', ['-C', repoRoot, 'ls-tree', '-r', oid], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (result.status !== 0 || typeof result.stdout !== 'string')
         return [];
-    const paths = [];
+    const gitlinks = [];
     for (const line of result.stdout.split('\n')) {
         // format: <mode> <type> <sha>\t<path>
         if (!line.startsWith('160000 '))
             continue;
         const tab = line.indexOf('\t');
-        if (tab >= 0)
-            paths.push(line.slice(tab + 1).trim());
+        if (tab < 0)
+            continue;
+        const [, , sha] = line.slice(0, tab).split(' ');
+        gitlinks.push({ path: line.slice(tab + 1).trim(), oid: sha ?? '' });
     }
-    return paths.sort(codePointCompare);
+    return gitlinks.sort((a, b) => codePointCompare(a.path, b.path));
+}
+/**
+ * Probe one gitlink: is the submodule checked out under repoRoot, does its clone hold the
+ * pinned OID, and where do the probe symbols occur at that OID. The grep runs against the
+ * pinned commit, not the submodule's working tree, so the answer is baseline-true and
+ * independent of whatever branch or WIP the checkout currently carries.
+ */
+function scanSubmodule(repoRoot, gitlink, symbols) {
+    const empty = (status) => ({ ...gitlink, status, hits: [], truncated: false });
+    const absolute = path.join(repoRoot, gitlink.path);
+    if (!isPopulatedSubmodule(absolute))
+        return empty('unpopulated');
+    if (execGit(absolute, ['cat-file', '-e', `${gitlink.oid}^{commit}`]).status !== 0)
+        return empty('oid-missing');
+    if (symbols.length === 0)
+        return empty('not-probed');
+    const patterns = symbols.flatMap((symbol) => ['-e', symbol]);
+    const grep = execGit(absolute, ['grep', '-n', '-I', '-w', '-F', ...patterns, gitlink.oid, '--']);
+    // git grep: 0 = matches, 1 = no match, anything else = error.
+    if (grep.status === 1)
+        return empty('scanned');
+    if (grep.status !== 0)
+        return empty('grep-failed');
+    const matchers = symbols.map((symbol) => ({ symbol, re: new RegExp(`(?<![\\w$])${escapeRegExp(symbol)}(?![\\w$])`) }));
+    const prefix = `${gitlink.oid}:`;
+    const hits = [];
+    let truncated = false;
+    for (const line of grep.stdout.split('\n')) {
+        if (!line.startsWith(prefix))
+            continue;
+        const match = /^(.+?):(\d+):(.*)$/.exec(line.slice(prefix.length));
+        if (!match)
+            continue;
+        const [, file, lineNumber, text] = match;
+        for (const { symbol, re } of matchers) {
+            if (!re.test(text))
+                continue;
+            if (hits.length >= SUBMODULE_HIT_CAP) {
+                truncated = true;
+                break;
+            }
+            hits.push({ file, line: Number(lineNumber), symbol, advisory: isTestOrGeneratedFile(file) });
+        }
+        if (truncated)
+            break;
+    }
+    return { ...gitlink, status: 'scanned', hits, truncated };
+}
+/**
+ * A submodule is populated when its directory is the top level of its own git checkout. An
+ * unpopulated gitlink is an empty directory (or missing), and `git -C` there resolves to the
+ * superproject instead.
+ */
+function isPopulatedSubmodule(absolute) {
+    if (!fs.existsSync(absolute) || !fs.statSync(absolute).isDirectory())
+        return false;
+    const top = execGit(absolute, ['rev-parse', '--show-toplevel']);
+    if (top.status !== 0)
+        return false;
+    try {
+        return fs.realpathSync(top.stdout.trim()) === fs.realpathSync(absolute);
+    }
+    catch {
+        return false;
+    }
+}
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+/**
+ * Coverage lines for gitlinks. The census edge set (perScope) never includes submodule files,
+ * so every gitlink gets a line that says either what the text probe found or that it was NOT
+ * scanned — a zero for an unscanned submodule must never read as "no consumer".
+ */
+function describeSubmoduleCoverage(scan, symbols, optedOut) {
+    if (optedOut)
+        return ['submodules: detection disabled (includeSubmodules=false) — gitlinks were NOT scanned; a zero count is NOT evidence of no consumer in a submodule'];
+    if (scan.length === 0)
+        return [];
+    const lines = [
+        `submodules: ${scan.length} gitlink(s); perScope and outputDigest exclude them. Probe = word-bounded fixed-string git grep for ${symbols.length} symbol(s) at each pinned OID (deleted-path import specifiers are not probed)`,
+    ];
+    for (const entry of scan) {
+        const at = `${entry.path}@${entry.oid.slice(0, 12)}`;
+        switch (entry.status) {
+            case 'scanned': {
+                if (entry.hits.length === 0) {
+                    lines.push(`submodule ${at}: scanned, no occurrence of the probed symbols`);
+                    break;
+                }
+                const files = new Set(entry.hits.map((hit) => hit.file)).size;
+                const production = entry.hits.filter((hit) => !hit.advisory).length;
+                lines.push(`submodule ${at}: ${entry.hits.length}${entry.truncated ? '+' : ''} text hit(s) in ${files} file(s) (${production} production) — product consumers OUTSIDE perScope; record them as grep-verified (submodule) edges`);
+                break;
+            }
+            case 'unpopulated':
+                lines.push(`submodule ${at}: NOT SCANNED (not checked out under the repo root; run git submodule update --init ${entry.path}) — a zero count is NOT evidence of no consumer`);
+                break;
+            case 'oid-missing':
+                lines.push(`submodule ${at}: NOT SCANNED (pinned commit absent from the submodule clone; fetch it) — a zero count is NOT evidence of no consumer`);
+                break;
+            case 'not-probed':
+                lines.push(`submodule ${at}: NOT PROBED (no symbol to search for) — grep the deleted-path specifiers by hand`);
+                break;
+            case 'grep-failed':
+                lines.push(`submodule ${at}: NOT SCANNED (git grep failed) — a zero count is NOT evidence of no consumer`);
+                break;
+        }
+    }
+    return lines;
 }
 function resolveDeclaredPaths(worktreeRoot, declared, label) {
     const resolved = [];
@@ -434,6 +585,53 @@ function resolveDeclaredPaths(worktreeRoot, declared, label) {
         resolved.push(normalized);
     }
     return uniqueSorted(resolved);
+}
+/**
+ * Vue SFC support (foundation has 342 .vue files, 281 under src/frontend). A tsconfig may
+ * list `src/**\/*.vue` in `include`, but `ts.createProgram` drops those roots silently —
+ * the extension is unknown to TS. So the census used to report "no consumer" for a symbol
+ * that a component import-gated, and the executor had to patch the gap by hand-grepping.
+ *
+ * These declarations teach the config parser about `.vue` (so `include`/`exclude` are
+ * honored, including the generated-directory exclusions) and then mask each SFC down to
+ * its `<script>` block, preserving line numbers, so the AST positions the checker sees are
+ * the real file lines.
+ */
+const VUE_FILE_EXTENSIONS = [
+    { extension: '.vue', isMixedContent: true, scriptKind: ts.ScriptKind.Deferred },
+];
+const SCRIPT_OPEN_RE = /^[ \t]*<script\b/;
+const SCRIPT_CLOSE_RE = /^[ \t]*<\/script>/;
+/**
+ * Blank everything outside the `<script>` block(s), keeping the line count identical so
+ * every position stays a true file position. Template markup is not TS; masking it rather
+ * than deleting it is what keeps the import line numbers trustworthy in diagnostics and
+ * edge records.
+ */
+function maskSingleFileComponent(text) {
+    const lines = text.split('\n');
+    let inScript = false;
+    let hasScript = false;
+    let sawClose = false;
+    const out = lines.map((line) => {
+        if (!inScript && SCRIPT_OPEN_RE.test(line)) {
+            inScript = true;
+            hasScript = true;
+            sawClose = false;
+            return '';
+        }
+        if (inScript && SCRIPT_CLOSE_RE.test(line)) {
+            inScript = false;
+            sawClose = true;
+            return '';
+        }
+        return inScript ? line : '';
+    });
+    // An unterminated <script> would swallow the rest of the file and silently attribute
+    // template text as code, so it is treated as "no usable script" instead.
+    if (inScript && !sawClose)
+        return { masked: '', hasScript: false };
+    return { masked: out.join('\n'), hasScript };
 }
 function loadProgramContext(worktreeRoot, scopeDir) {
     const scopeAbs = path.join(worktreeRoot, scopeDir);
@@ -451,7 +649,7 @@ function loadProgramContext(worktreeRoot, scopeDir) {
     if (isFile(configPath)) {
         const read = ts.readConfigFile(configPath, ts.sys.readFile);
         if (!read.error) {
-            const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(configPath), undefined, configPath);
+            const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(configPath), undefined, configPath, undefined, VUE_FILE_EXTENSIONS);
             if (parsed.fileNames.length > 0) {
                 rootNames = parsed.fileNames.map((file) => path.resolve(file));
                 options = { ...parsed.options, noEmit: true };
@@ -486,7 +684,7 @@ function discoverSourceFiles(root) {
             const absolute = path.join(directory, entry.name);
             if (entry.isDirectory())
                 walk(absolute);
-            else if (/\.(?:ts|tsx)$/.test(entry.name))
+            else if (SOURCE_FILE_RE.test(entry.name))
                 files.push(absolute);
         }
     };
@@ -509,7 +707,7 @@ function discoverAdvisoryFiles(root) {
             const absolute = path.join(directory, entry.name);
             if (entry.isDirectory())
                 walk(absolute);
-            else if (/\.(?:ts|tsx)$/.test(entry.name)) {
+            else if (SOURCE_FILE_RE.test(entry.name)) {
                 const relative = toPosixPath(path.relative(root, absolute));
                 if (isTestOrGeneratedFile(relative))
                     files.push(absolute);
@@ -710,16 +908,20 @@ function resolveTsModulePath(base) {
         `${base}.ts`,
         `${base}.tsx`,
         `${base}.d.ts`,
+        `${base}.vue`,
         path.join(base, 'index.ts'),
         path.join(base, 'index.tsx'),
         path.join(base, 'index.d.ts'),
+        path.join(base, 'index.vue'),
     ];
     for (const candidate of candidates) {
-        if (!/\.(?:ts|tsx|d\.ts)$/.test(candidate))
+        if (!/\.[cm]?[jt]sx?$/.test(candidate) && !/\.vue$/.test(candidate))
             continue;
         if (isFile(candidate))
             return candidate;
     }
+    // A .js specifier that points at a .vue sibling (Vue tooling commonly imports './x.vue'
+    // directly, but a re-export may spell .js).
     if (/\.[cm]?js$/.test(base))
         return resolveTsModulePath(base.replace(/\.[cm]?js$/, ''));
     return null;
@@ -732,6 +934,22 @@ function createInjectedHost(options, resolver) {
             return undefined;
         return { resolvedFileName: resolved, extension: extensionFor(resolved), isExternalLibraryImport: false };
     });
+    // `.vue` roots survive `parseJsonConfigFileContent` (extraFileExtensions) but not program
+    // creation unless the extension is allowed; the file is then served masked to its script.
+    const reader = host.readFile.bind(host);
+    const sourceFileReader = host.getSourceFile.bind(host);
+    host.getSourceFile = (fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile) => {
+        if (!fileName.endsWith('.vue')) {
+            return sourceFileReader(fileName, languageVersionOrOptions, onError, shouldCreateNewSourceFile);
+        }
+        const text = reader(fileName);
+        if (text === undefined)
+            return undefined;
+        const { masked, hasScript } = maskSingleFileComponent(text);
+        if (!hasScript)
+            return undefined;
+        return ts.createSourceFile(fileName, masked, languageVersionOrOptions, true, ts.ScriptKind.TS);
+    };
     return host;
 }
 /* -------------------------------------------------------------------------- */
@@ -881,7 +1099,9 @@ function collectConsumerEdges(program, checker, worktreeRoot, scopeDir, targets,
                         ? 'type-import'
                         : classifyImportUsage(sourceFile, checker, element.name, emitDecoratorMetadata);
                     const kind = kindForTarget(targets.get(importedName), usage, explicitTypeOnly);
-                    record(importedName, kind, statementLine(sourceFile, statement));
+                    // Point at the BINDING, not at `import {`. A multi-line import puts the symbol on its
+                    // own line, and that is the line a reader (or a grep) quotes when discussing it.
+                    record(importedName, kind, statementLine(sourceFile, element));
                 }
                 continue;
             }
@@ -898,7 +1118,7 @@ function collectConsumerEdges(program, checker, worktreeRoot, scopeDir, targets,
                         continue;
                     const explicitTypeOnly = statement.isTypeOnly || element.isTypeOnly;
                     const kind = kindForTarget(targets.get(importedName), explicitTypeOnly ? 'type-import' : 'runtime-import', explicitTypeOnly);
-                    record(importedName, kind, statementLine(sourceFile, statement));
+                    record(importedName, kind, statementLine(sourceFile, element));
                 }
             }
         }
@@ -1047,7 +1267,24 @@ function barrelKindForOrigin(originFile) {
 /* -------------------------------------------------------------------------- */
 /* Scope partition + owner-scope exclusion                                    */
 /* -------------------------------------------------------------------------- */
-/** src/backend/<seg> → <seg>; src/db → S-DB; src/contracts → S-CONTRACTS; else S-PKG-<SEG>. */
+/**
+ * Scope partition. The fan-out gate counts DISTINCT consumer scopes, so a partition that is
+ * too coarse silently disables the gate.
+ *
+ *   src/backend/<seg>/...   → <seg>            (one scope per backend module)
+ *   src/db/...              → S-DB
+ *   src/contracts/...       → S-CONTRACTS
+ *   src/frontend/<area>/<feature>/... → S-FE-<AREA>-<FEATURE>
+ *   src/frontend/<area>/...           → S-FE-<AREA>
+ *   src/frontend/<file>               → S-FE-ROOT
+ *   src/<seg>/...           → S-PKG-<SEG>
+ *
+ * The frontend arm matters: education-platform has 281 SFCs spread over 45 features, 32
+ * widgets, 15 pages and 22 entities. Collapsing them all into one S-PKG-FRONTEND made a
+ * ten-component cascade look like a single consumer. Area+feature mirrors the real unit of
+ * ownership a plan can hand to one task, and the area prefix keeps colliding feature names
+ * (features/calendar vs pages/calendar) apart.
+ */
 function scopeForFile(repoRelativeFile, scopeDir) {
     const prefix = scopeDir === '' ? '' : `${scopeDir}/`;
     if (prefix !== '' && !repoRelativeFile.startsWith(prefix))
@@ -1064,11 +1301,26 @@ function scopeForFile(repoRelativeFile, scopeDir) {
             return 'S-DB';
         if (segments[1] === 'contracts')
             return 'S-CONTRACTS';
+        if (segments[1] === 'frontend')
+            return frontendScopeFor(segments.slice(2));
         // src/<seg>/... → S-PKG-<SEG>; a file directly under src → S-PKG-ROOT.
         return segments.length >= 3 ? `S-PKG-${segments[1].toUpperCase()}` : 'S-PKG-ROOT';
     }
     // Non-src package content (seeds, scripts, ...) still needs a deterministic scope.
     return segments.length >= 2 ? `S-PKG-${segments[0].toUpperCase()}` : 'S-PKG-ROOT';
+}
+/** src/frontend/<area>/<feature>/... → S-FE-<AREA>-<FEATURE> (see scopeForFile). */
+function frontendScopeFor(rest) {
+    const normalize = (value) => value.toUpperCase().replace(/[^A-Z0-9]+/g, '-');
+    const area = rest[0];
+    // A file sitting directly under src/frontend (Root.vue, main.ts) has no owning area.
+    if (area === undefined || rest.length === 1)
+        return 'S-FE-ROOT';
+    // Deeper paths always carry an owning feature directory: src/frontend/pages/examinations/hub/ui.vue
+    // belongs to pages/examinations, not to pages/examinations/hub.
+    if (rest.length === 2)
+        return `S-FE-${normalize(area)}`;
+    return `S-FE-${normalize(area)}-${normalize(rest[1])}`;
 }
 function resolveOwnerScopes(input, targets, scopeDir) {
     if (typeof input.ownerScope === 'string' && input.ownerScope !== '')
@@ -1154,14 +1406,16 @@ function canonicalJson(value) {
 /* -------------------------------------------------------------------------- */
 /* Small utilities                                                            */
 /* -------------------------------------------------------------------------- */
-function statementLine(sourceFile, statement) {
-    return sourceFile.getLineAndCharacterOfPosition(statement.getStart(sourceFile)).line + 1;
+function statementLine(sourceFile, node) {
+    return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 }
 function extensionFor(file) {
     if (file.endsWith('.d.ts'))
         return '.d.ts';
     if (file.endsWith('.tsx'))
         return '.tsx';
+    // A masked SFC is handed to TS as TS text, so its module extension must be .ts; reporting
+    // .vue would make the program look for a .vue emitter/resolver rule that does not exist.
     return '.ts';
 }
 function isTestOrGeneratedFile(repoRelativeFile) {
@@ -1249,6 +1503,9 @@ function censusCacheKey(input) {
         (input.renamedPaths ?? []).map((r) => `${r.from}>${r.to}`).sort(),
         ts.version,
         RESOLUTION_STRATEGY,
+        // Supplementary passes change the output (not the digest), so they key the cache too.
+        input.transitiveDepth ?? 0,
+        input.includeSubmodules !== false,
     ]);
 }
 /**
@@ -1264,7 +1521,8 @@ export function createScopeProgram(root, scopeDir) {
     const packages = collectWorkspacePackages(root);
     const resolver = createInjectedResolver(root, packages);
     const host = createInjectedHost(context.options, resolver);
-    const program = ts.createProgram({ rootNames: [...context.rootNames].sort(codePointCompare), options: context.options, host });
+    const options = { ...context.options, allowNonTsExtensions: true };
+    const program = ts.createProgram({ rootNames: [...context.rootNames].sort(codePointCompare), options, host });
     return { program, checker: program.getTypeChecker() };
 }
 /** Resolve a baseline ref to an immutable commit OID (so a moved HEAD invalidates the cache). */
