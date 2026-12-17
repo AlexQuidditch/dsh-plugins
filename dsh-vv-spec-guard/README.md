@@ -15,6 +15,20 @@
 - **Тул `spec_guard_evidence`** (§M): побайтовая проверка evidence anchor (`path`, `start_line`, `end_line`, `excerpt`) с вердиктами `MATCH | MISMATCH | OUT_OF_RANGE | UNREADABLE` и `anchor_digest`.
 - **Лог-вердикты** при наблюдении spec-файлов через `fs/observed` (событие уведомительное: результат тула оно менять не может, поэтому явные тулы — основной канал).
 
+## Claude Code (и другие MCP-клиенты)
+
+`bin/mcp.mjs` — stdio MCP-мост без зависимостей: поднимает этот же плагин из `lib/` и отдаёт все `spec_guard_*` как MCP-инструменты (`mcp__spec-guard__spec_guard_lint` и т.д.). Вердикты и digest-ы в `approvals.json` те же, что в dsh, поэтому spec/plan можно вести в Claude Code, а исполнять (`vv-execute`) в dsh.
+
+```bash
+claude mcp add spec-guard --scope user -- node ~/projects/dsh-plugins/dsh-vv-spec-guard/bin/mcp.mjs
+```
+
+- Корень репозитория — рабочая директория клиента (`SPEC_GUARD_CWD` переопределяет); конфиг плагина — JSON в `SPEC_GUARD_CONFIG`.
+- stdout — только JSON-RPC, логи в stderr; boot-маркер пишется в `$SPEC_GUARD_HOME` (по умолчанию `$TMPDIR/spec-guard-mcp`), а не в `~/.dsh`.
+- После `tsc` (пересборки `lib/`) перезапусти сессию клиента — мост читает `lib/` при старте.
+- Скиллы `vv-spec`, `vv-plan`, `vv-review`, `vv-reflect` несут блок `<host_claude_code>` с соответствием инструментов; подключаются симлинками в `~/.claude/skills/`.
+- Рекомендуемое правило permissions: `"ask": ["mcp__spec-guard__spec_guard_approve"]` — одобрение digest-а требует клика человека.
+
 ## Гейты против регрессий (`<vv-quality-gates>`)
 
 Включаются секцией `<vv-quality-gates>` в overlay репозитория (`overlayPath`); без неё молчат. Повод — пакет, сломавший два критических сценария (выбор актора не переживал reload, холодный deep link на приватную страницу уходил на `/dashboard`) при зелёных unit-тестах и при уже существующем e2e-сценарии на это поведение.

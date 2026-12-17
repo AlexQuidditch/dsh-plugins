@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session transfer",
+    "description": "Moves an idle session to another DSH host over SSH: copies the raw log, subagent logs, and attachments, attaches the session to a workspace on the target, and removes it from the source after the target confirms. Conflicting session ids are refused."
+  }
+}

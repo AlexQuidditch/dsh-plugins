@@ -321,7 +321,9 @@
                 # mounted it made this preset fail activation ("never started").
               # vv subagents (implementer / reviewer / spec-review roles embedded
               # in the vv-execute and vv-review skills) are pinned to the fast
-              # DeepSeek-V41-Flash route at maximum reasoning effort; the
+              # DeepSeek-V41-Flash route at high reasoning effort (lowered from
+              # max on 2026-12-14; keep .dsh/workspace.yaml model.workers in
+              # step for fork/workflow children, which inherit that route); the
               # controller itself runs on whatever the workspace/global default
               # resolves to (the dsh-plugins workspace policy names GLM-5.3).
               #
@@ -352,7 +354,7 @@
                   agentOptions:
                     provider: deepseek-account
                     model: deepseek-flash
-                    reasoningEffort: max
+                    reasoningEffort: high
               # Fork is deliberately NOT model-pinned: a fork child continues
               # this same conversation, so it keeps the parent's route for
               # KV-cache reuse and coherence. Model pinning applies to

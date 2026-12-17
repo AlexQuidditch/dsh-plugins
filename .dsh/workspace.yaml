@@ -14,7 +14,7 @@ model:
   workers:
     provider: deepseek-account
     model: deepseek-flash
-    reasoningEffort: max
+    reasoningEffort: high
   # One-shot degradation chain for terminal QUOTA / RATE_LIMIT failures.
   fallback:
     - provider: deepseek-account

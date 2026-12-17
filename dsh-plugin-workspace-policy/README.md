@@ -26,7 +26,7 @@
 
 - мастер-сессии репозитория `dsh-plugins` стартуют на `zai/glm-5.3, effort=max`;
 - все дочерние агенты (`subagent` / `subagent_fork` / `workflow` / `ralph`) —
-  на `deepseek-official/deepseek-flash, effort=max`;
+  на `deepseek-official/deepseek-flash, effort=high`;
 - при отказе основного маршрута по квоте/лимитам — однократная деградация на
   резервный;
 - переключение модели конкретной сессии в композере работает как обычно.

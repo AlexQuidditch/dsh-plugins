@@ -1,0 +1,29 @@
+# dsh-session-transfer bundle patch.
+#
+# The same bundle runs on both machines:
+#   - the receiver watches <DSH_HOME>/session-transfer/inbox on every machine;
+#   - the sender button is shown only on a machine that is not the configured
+#     peer itself (auto-detected from os.hostname() and peer.id/sshTarget).
+#
+# Configure the peer here. On MacBook-Pro this moves sessions to mac-mini; on
+# mac-mini the button is hidden automatically and only the receiver runs.
+- insert:
+    - id: session-transfer
+      name: dsh-session-transfer
+      config:
+        peer:
+          id: mac-mini
+          label: mac-mini
+          # SSH alias or user@host used by the sender.
+          sshTarget: mac-mini
+          # Empty means "$HOME/.dsh" on the target, resolved over SSH.
+          remoteDshHome: ''
+        # Include subagent descendants of the transferred session.
+        includeSubagents: true
+        # auto | true | false. auto hides the sender on the peer host itself.
+        sender: auto
+        # Three minutes for each transfer/poll.
+        timeoutMs: 180000
+        watcher:
+          enabled: true
+          pollMs: 1000

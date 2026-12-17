@@ -1533,10 +1533,17 @@ function lintCensusIncomplete(planRoot, verdict, census) {
         return;
     const specSymbols = new Set(specSet.symbols.map((symbol) => symbol.toLowerCase()));
     const specPaths = new Set(specSet.paths);
+    // Symmetric with lintCensusInputs: a delete/rename path inside a product submodule cannot be a
+    // census input (the census worktree never populates submodule files), so the spec-pinned census
+    // set structurally cannot contain it. Exempt it here exactly as the spec side does; the execution
+    // gate (spec_guard_undeclared_deletion) still checks the actual submodule deletion against the
+    // plan's declared <deletes>/<renames> paths, so no coverage is lost.
+    const submodules = (census.submodulePaths ?? []).map(normalizeRepoPath);
+    const inSubmodule = (value) => submodules.some((gitlink) => value === gitlink || value.startsWith(`${gitlink}/`));
     for (const entry of collect(planRoot, /^D-\d+$/)) {
         const path = (childrenNamed(entry, 'path')[0]?.text ?? '').trim();
         const symbol = (childrenNamed(entry, 'symbol')[0]?.text ?? '').trim();
-        if (path !== '' && !specPaths.has(path)) {
+        if (path !== '' && !specPaths.has(path) && !inSubmodule(normalizeRepoPath(path))) {
             verdict.errors.push({ rule: 'census-incomplete', message: `plan deletes path ${path} is absent from the spec-pinned census set` });
         }
         if (symbol !== '' && !specSymbols.has(symbol.toLowerCase())) {
@@ -1545,7 +1552,7 @@ function lintCensusIncomplete(planRoot, verdict, census) {
     }
     for (const entry of collect(planRoot, /^R-\d+$/)) {
         const from = (childrenNamed(entry, 'from')[0]?.text ?? '').trim();
-        if (from !== '' && !specPaths.has(from) && !specSymbols.has(from.toLowerCase())) {
+        if (from !== '' && !specPaths.has(from) && !specSymbols.has(from.toLowerCase()) && !inSubmodule(normalizeRepoPath(from))) {
             verdict.errors.push({ rule: 'census-incomplete', message: `plan renames from ${from} is absent from the spec-pinned census set` });
         }
     }
