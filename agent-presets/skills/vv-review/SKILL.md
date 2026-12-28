@@ -198,7 +198,7 @@ EXCERPT: &lt;verbatim source lines for start-end, no ellipsis, no commentary ins
 <reason_codes>
   <reason code="MAX_PASSES">fix-pass budget exhausted, verify-only pass done, findings remain</reason>
   <reason code="MAX_REVISION_ROUNDS">revision-round budget exhausted</reason>
-  <reason code="DETERMINISTIC_FAILURE">3rd identical failure fingerprint — retry forbidden</reason>
+  <reason code="DETERMINISTIC_FAILURE">the same failure (reason code, command, error) a third time — retry forbidden</reason>
   <reason code="OPERATOR_GRANT_REQUIRED">budget exhausted; continuing needs an explicit user grant</reason>
   <reason code="STALE_APPROVAL">artifact changed after approval — re-approval required</reason>
   <reason code="REJECTED_EVIDENCE">finding dropped for failed anchor verification</reason>
@@ -278,7 +278,6 @@ Finding: &lt;brief finding text&gt;
 Context checked: &lt;what was checked before escalating&gt;
 Why not auto-fixable: &lt;one-line reason&gt;
 Suggested default: &lt;best recommendation, or "none"&gt;</format>
-<rule>When triage ran for a task, the fix commit carries the trailer Vv-Triage-Bias: &lt;bias&gt;.</rule>
 </triage_bias>
 
 <split_revision_verification>

@@ -171,7 +171,7 @@ export interface ReceiptLike {
     ac_id?: string;
     command?: string;
     exit_code?: number;
-    /** Actor-run receipts: e2e | probe (absent for command receipts). */
+    /** Actor-run receipts: e2e | probe. `mutation`: a command run on deliberately broken code. Absent for ordinary command receipts. */
     kind?: string;
     /** `git rev-parse HEAD` when the receipt was written. */
     head_oid?: string;

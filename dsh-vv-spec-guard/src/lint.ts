@@ -323,7 +323,7 @@ export interface ReceiptLike {
   ac_id?: string
   command?: string
   exit_code?: number
-  /** Actor-run receipts: e2e | probe (absent for command receipts). */
+  /** Actor-run receipts: e2e | probe. `mutation`: a command run on deliberately broken code. Absent for ordinary command receipts. */
   kind?: string
   /** `git rev-parse HEAD` when the receipt was written. */
   head_oid?: string
@@ -481,19 +481,28 @@ function normalizeCommand(value: string): string {
   return decodeXmlEntities(value).trim()
 }
 
-/** §L: every declared verification command must have an exit_code 0 receipt. */
+/**
+ * §L: the latest run of every declared verification command must have exit_code 0. receipts.jsonl is
+ * append-only, so file order is run order: an earlier red run is history, a later red run cancels an
+ * earlier green one. Baseline receipts (pre-change code) and mutation receipts (deliberately broken
+ * code) say nothing about the delivered code, so neither counts.
+ */
 function checkVerificationReceipts(verdict: LintVerdict, root: XmlNode, receipts: ReceiptLike[]): void {
   for (const command of verificationCommands(root)) {
-    const matching = receipts.filter((receipt) => typeof receipt.command === 'string' && normalizeCommand(receipt.command) === command)
-    if (matching.length === 0) {
+    const matching = receipts.filter((receipt) => receipt.baseline !== true && (receipt.kind ?? '').toLowerCase() !== 'mutation'
+      && typeof receipt.command === 'string' && normalizeCommand(receipt.command) === command)
+    const latest = matching.at(-1)
+    if (latest === undefined) {
       verdict.errors.push({
         rule: 'receipt-missing',
         message: `RECEIPT MISSING: no receipts.jsonl line for verification command "${command}"`,
       })
-    } else if (!matching.some((receipt) => receipt.exit_code === 0)) {
+    } else if (latest.exit_code !== 0) {
       verdict.errors.push({
         rule: 'receipt-failed',
-        message: `RECEIPT FAILED: verification command "${command}" has no exit_code 0 receipt`,
+        message: matching.some((receipt) => receipt.exit_code === 0)
+          ? `RECEIPT FAILED: the latest run of verification command "${command}" is red — an earlier exit_code 0 receipt does not count`
+          : `RECEIPT FAILED: verification command "${command}" has no exit_code 0 receipt`,
       })
     }
   }

@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Custom DSH agent presets: vv-controller (vv-opencode work policy) and standard-browser (the standard agent plus browser-only subagents).",
+  "scripts": {
+    "test": "node --test skills/vv-execute/scripts/vv.test.mjs"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"

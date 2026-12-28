@@ -23,6 +23,19 @@ const check = (name, cond, detail) => {
 const has = (verdict, rule, kind = 'errors') => verdict[kind].some((finding) => finding.rule === rule)
 const msg = (verdict, rule, kind = 'errors') => verdict[kind].filter((finding) => finding.rule === rule).map((finding) => finding.message).join(' | ')
 
+// ── §L latest run wins ────────────────────────────────────────────────────────
+const RECEIPT_PLAN = '<plan package="p"><status>applied</status><T-001><title>t</title>'
+  + '<verification><command>pnpm test</command></verification></T-001></plan>'
+const runs = (...receipts) => lintPlan(RECEIPT_PLAN, { receipts: receipts.map((receipt) => ({ command: 'pnpm test', ...receipt })) })
+const receiptErrors = (verdict) => verdict.errors.map((error) => error.rule).filter((rule) => rule.startsWith('receipt-')).join(',')
+check('receipts: red then green → clean', receiptErrors(runs({ exit_code: 1 }, { exit_code: 0 })) === '')
+const regressed = runs({ exit_code: 0 }, { exit_code: 1 })
+check('receipts: green then red → receipt-failed', receiptErrors(regressed) === 'receipt-failed' && msg(regressed, 'receipt-failed').includes('latest run'))
+check('receipts: a red baseline after a green run is ignored', receiptErrors(runs({ exit_code: 0 }, { exit_code: 1, baseline: true })) === '')
+check('receipts: a red mutation run after a green run is ignored', receiptErrors(runs({ exit_code: 0 }, { exit_code: 1, kind: 'mutation' })) === '')
+check('receipts: a mutation run that stayed green does not hide a red run', receiptErrors(runs({ exit_code: 1 }, { exit_code: 0, kind: 'mutation' })) === 'receipt-failed')
+check('receipts: a green baseline alone → receipt-missing', receiptErrors(runs({ exit_code: 0, baseline: true })) === 'receipt-missing')
+
 // ── parsers ───────────────────────────────────────────────────────────────────
 const OVERLAY = `<repo-runtime>
 <vv-quality-gates>

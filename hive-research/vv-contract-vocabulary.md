@@ -148,17 +148,16 @@ accepting DONE the executor verifies the change physically: `git status --porcel
 never counts. On mismatch: treat as `DETERMINISTIC_FAILURE` candidate (§E) and
 re-dispatch with the assertion context (§E).
 
-## E. Retry safety + failure fingerprints [S]
+## E. Retry safety + repeated failures [S]
 
 - Every re-dispatch includes an assertion block: what the previous attempt
   already did (changed files, current `git rev-parse HEAD`), the exact failure
   output, and what must be different this time. A re-dispatch that could
   double-apply work is forbidden — the packet states which steps are already done.
-- Failure fingerprint: `sha256(reason_code + command + first 200 chars of
-  normalized error message + HEAD oid)`, reported as first 12 hex chars.
-- **3rd identical fingerprint → stop retrying.** Park the task with
-  `DETERMINISTIC_FAILURE` + the fingerprint, escalate to the user. Productive
-  progress (any accepted change between attempts) resets the ladder.
+- **Same failure (reason code, command, error) a 3rd time → stop retrying.**
+  Park the task with `DETERMINISTIC_FAILURE`, escalate to the user. Productive
+  progress (any accepted change between attempts) resets the count. No hash is
+  computed: the executor compares the three fields directly.
 - Provider quota/rate-limit failures are NEVER counted as deterministic
   (hive: `limits_reached` is excluded from the parking rule).
 
@@ -285,7 +284,7 @@ Why not auto-fixable: <one-line reason>
 Suggested default: <best recommendation, or "none">
 ```
 
-- The bias is stamped into every fix commit as a trailer: `Vv-Triage-Bias: courageous`.
+- The bias is not stamped into commits: nothing read the former `Vv-Triage-Bias` trailer.
 
 ## K. Approval digests — host-issued [G][S]
 
@@ -341,14 +340,15 @@ closeout):
 
 - `provenance`: `executor` (session ran it) — reserved value `controller` for
   host-run commands in future.
-- **[S]** vv-execute: the verify step appends the receipt line (bash
-  `printf '%s\n' '<json>' >> .vvoc/specs/<id>/receipts.jsonl` or write tool);
+- **[S]** vv-execute: `scripts/vv.mjs run` executes the command and appends the receipt line,
+  `scripts/vv.mjs actor` appends the receipt of a scenario run; nobody writes lines by hand;
   mark-applied is forbidden unless every task's `<verification><command>` and
-  the closeout overlay command have a receipt with `exit_code: 0`.
+  the closeout overlay command have `exit_code: 0` on their latest counted
+  receipt (`baseline: true` and `kind: "mutation"` lines do not count). Earlier red receipts are history and do not block.
 - **[G]** `spec_guard_lint` package mode: when plan status is `applied` (or on
   explicit request), cross-check plan verification commands against
-  receipts.jsonl: missing command → error `receipt-missing`; present but no
-  `exit_code: 0` line → error `receipt-failed`. Draft/approved plans: no receipt
+  receipts.jsonl: no counted line for a command → error `receipt-missing`;
+  latest counted line without `exit_code: 0` → error `receipt-failed`. Draft/approved plans: no receipt
   requirement (warning at most).
 
 ## M. Byte-evidence checker [G]
@@ -387,22 +387,25 @@ Tool: **`spec_guard_evidence`** (new, in dsh-vv-spec-guard).
 
 ## O. Post-fix diff guardrail (hive M3, ADR-020) [S]
 
-Before EVERY task commit, the executor scans the staged/working diff
-(`git diff` + `git diff --cached`) for dangerous patterns:
+Before EVERY task commit, vv-execute `scripts/vv.mjs stage` stages the task's
+files, new ones included, and scans `git diff --cached` for dangerous patterns.
+Content patterns look at added lines only:
 
 | Pattern id | Matches |
 |---|---|
 | `shell_pipe_to_interpreter` | `curl … \| sh`, `wget … \| bash` etc. |
 | `ci_workflow_edit` | changes under `.github/workflows/`, `.gitlab-ci.yml` |
 | `secrets_pattern_match` | AKIA[0-9A-Z]{16}, `ghp_…`, `-----BEGIN … PRIVATE KEY-----` |
-| `dotenv_edit` | changes to `.env*` files |
+| `dotenv_edit` | changes to `.env*` and `*.env` files and to files under a `.env*` directory; `process.env` in code is not a match |
 | `lockfile_change` | changes to `pnpm-lock.yaml`, `package-lock.json`, `yarn.lock`, `Gemfile.lock` |
-| `permission_change` | `chmod`, `chown`, file-mode changes in diff header |
+| `permission_change` | `chmod`, `chown`, a changed mode of an existing file; a deletion is not a match |
 
 On a match: STOP before committing, show the user the exact matched bytes
 (file + line), and require explicit confirmation. A confirmation is a waiver
 bound to those exact bytes — record it in the commit message body as
 `Guardrail-Waiver: <pattern_id> sha256:<first 16 hex of the matched line>`.
+For path patterns the matched line is the file's `git diff --cached --raw` line: it
+carries the blob id, so the waiver does not cover a later change of the same file.
 Never blanket-disable a pattern.
 
 ## P. Operational state vocabulary (panel) [P][G]

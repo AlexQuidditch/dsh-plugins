@@ -140,6 +140,14 @@ function parseSkillDocument(text, fallbackName) {
   }
 }
 
+/**
+ * Child session id -> the session that spawned it. Module-level on purpose: an
+ * agent preset may mount this plugin separately for parent and child, and both
+ * instances must see the link. Process-local: after a host restart the mode
+ * falls back to what the child passes, and its routing block names `steer`.
+ */
+const parentOf = new Map()
+
 export function apply(ctx, input = {}) {
   const config = { ...DEFAULTS, ...(input !== null && typeof input === 'object' ? input : {}) }
   if (!Array.isArray(config.allowedRoots)) config.allowedRoots = []
@@ -429,7 +437,7 @@ export function apply(ctx, input = {}) {
     return [
       '[managed-session report routing]',
       `You were spawned from parent session "${parentSessionId}". When your task is complete, push the full report into that parent session with the session_send tool:`,
-      `session_send { sessionId: "${parentSessionId}", text: "<the complete report>", mode: "queue" }`,
+      `session_send { sessionId: "${parentSessionId}", text: "<the complete report>", mode: "steer" }`,
       'Start the text with a header line that names the task, e.g. "[managed-session report] adversarial review: <short title>"; then put the complete report in text — status envelope, anchored findings, coverage ledger, or whatever your task requires — not just a summary.',
       'After the push succeeds, write a one-paragraph summary as your own final answer. If session_send is unavailable or fails, still finish normally: the parent can read your result with session_status.',
     ].join('\n')
@@ -528,6 +536,8 @@ export function apply(ctx, input = {}) {
       const sessionId = created && typeof created.sessionId === 'string' ? created.sessionId : undefined
       if (sessionId === undefined) return { ok: false, cwd, error: 'create не вернул sessionId' }
       inheritSandbox(exec, sessionId)
+      // Linked before the first prompt, so even an instant reply is steered.
+      if (callerAgent !== undefined && callerAgent !== null && typeof callerAgent.id === 'string') parentOf.set(sessionId, callerAgent.id)
       if (selection !== undefined) {
         const recorded = recordSelection(sessionId, selection)
         if (recorded !== undefined) {
@@ -569,13 +579,13 @@ export function apply(ctx, input = {}) {
 
   const sendTool = {
     name: 'session_send',
-    description: 'Отправить сообщение в существующую сессию (в том числе в сессию, созданную session_spawn, и обратно в parent-сессию из managed-сессии). Холодная сессия будет поднята с диска. mode=queue — в очередь следующего хода, mode=steer — в текущий ход, если он идёт.',
+    description: 'Отправить сообщение в существующую сессию (в том числе в сессию, созданную session_spawn, и обратно в parent-сессию из managed-сессии). Холодная сессия будет поднята с диска. mode=queue — в очередь следующего хода, mode=steer — в текущий ход, а если сессия простаивает, сразу запускает новый. Сообщение из managed-сессии в её parent-сессию всегда уходит как steer.',
     parameters: {
       type: 'object',
       properties: {
         sessionId: { type: 'string', description: 'ID целевой сессии.' },
         text: { type: 'string', description: 'Текст сообщения.' },
-        mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue (по умолчанию) или steer.' },
+        mode: { type: 'string', enum: ['queue', 'steer'], description: 'queue (по умолчанию) или steer. Для parent-сессии всегда steer.' },
       },
       required: ['sessionId', 'text'],
     },
@@ -603,7 +613,12 @@ export function apply(ctx, input = {}) {
       const text = args && typeof args.text === 'string' ? args.text.trim() : ''
       if (sessionId.length === 0) return { ok: false, error: 'sessionId обязателен' }
       if (text.length === 0) return { ok: false, error: 'text обязателен и не может быть пустым' }
-      const mode = args && args.mode === 'steer' ? 'steer' : 'queue'
+      // A child reaching its parent must be acted on at once: `steer` joins the
+      // parent's running turn at the next step and starts a turn when it is
+      // idle, while `queue` would wait for the running turn to end.
+      const senderId = exec && exec.agent ? exec.agent.id : undefined
+      const toParent = senderId !== undefined && parentOf.get(senderId) === sessionId
+      const mode = toParent || (args && args.mode === 'steer') ? 'steer' : 'queue'
       if (config.allowedRoots.length > 0) {
         const targetCwd = await cwdOf(sc, sessionId, exec.signal)
         if (targetCwd !== undefined && !withinRoots(targetCwd, config.allowedRoots)) {

@@ -383,7 +383,7 @@ const routedPrompt = routedCalls[routedCalls.length - 1]
 const routedText = routedPrompt.request.content[0].text
 check('reportToParent: prompt сохраняет исходный текст первым', routedText.startsWith('сделай ревью и пришли отчёт\n\n'), routedText.slice(0, 120))
 check('reportToParent: prompt содержит routing-блок с id родителя', routedText.includes('[managed-session report routing]') && routedText.includes('caller-1'), routedText.slice(-500))
-check('reportToParent: routing называет session_send и полный отчёт', routedText.includes('session_send') && routedText.includes('mode: "queue"') && routedText.includes('complete report'), routedText.slice(-500))
+check('reportToParent: routing называет session_send и полный отчёт', routedText.includes('session_send') && routedText.includes('mode: "steer"') && routedText.includes('complete report'), routedText.slice(-500))
 check('reportToParent: ровно одна доставка prompt', root.sessionController.calls.filter((call) => call.method === 'prompt').length === promptCallsBefore + 1)
 
 const noPromptDecor = root.sessionController.calls.filter((call) => call.method === 'prompt')
@@ -463,6 +463,20 @@ check('status по несуществующей сессии возвращае�
 const send = byName(tools, 'session_send')
 const sent = await send.execute({ sessionId: created.sessionId, text: 'продолжай', mode: 'steer' }, exec)
 check('send доставляет steer-сообщение', sent.ok === true && sent.mode === 'steer', JSON.stringify(sent))
+const lastPrompt = () => root.sessionController.calls.filter((call) => call.method === 'prompt').at(-1).request
+const fromChild = { ...exec, agent: { id: routed.sessionId } }
+const reported = await send.execute({ sessionId: 'caller-1', text: 'отчёт' }, fromChild)
+check('send child → parent: по умолчанию steer', reported.ok === true && reported.mode === 'steer' && lastPrompt().mode === 'steer' && lastPrompt().sessionId === 'caller-1', JSON.stringify(reported))
+const forced = await send.execute({ sessionId: 'caller-1', text: 'отчёт', mode: 'queue' }, fromChild)
+check('send child → parent: явный queue тоже становится steer', forced.ok === true && forced.mode === 'steer' && lastPrompt().mode === 'steer', JSON.stringify(forced))
+const otherMount = await makeRoot(liveSessions, {})
+const crossMount = await byName(otherMount.tools, 'session_send').execute({ sessionId: 'caller-1', text: 'отчёт' }, fromChild)
+check('send child → parent: steer и из другого экземпляра плагина', crossMount.ok === true && crossMount.mode === 'steer', JSON.stringify(crossMount))
+await otherMount.fiber.dispose()
+const sibling = await send.execute({ sessionId: created.sessionId, text: 'привет' }, fromChild)
+check('send child → чужая сессия: остаётся queue', sibling.ok === true && sibling.mode === 'queue' && lastPrompt().mode === 'queue', JSON.stringify(sibling))
+const downward = await send.execute({ sessionId: routed.sessionId, text: 'ещё задача' }, exec)
+check('send parent → child: по умолчанию queue', downward.ok === true && downward.mode === 'queue' && lastPrompt().mode === 'queue', JSON.stringify(downward))
 const sendEmpty = await send.execute({ sessionId: created.sessionId, text: '  ' }, exec)
 check('send с пустым текстом отклоняется', sendEmpty.ok === false)
 
